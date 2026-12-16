@@ -21,6 +21,7 @@ const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url))
 const ENGINE_DIR = join(PACKAGE_DIR, 'engine')
 const ANALYZE = join(ENGINE_DIR, 'pdf_analyze.py')
 const RENDER = join(ENGINE_DIR, 'pdf_render.py')
+const DOCX_EXPORT = join(ENGINE_DIR, 'docx_export.py')
 const OCR_PS1 = join(ENGINE_DIR, 'win_ocr.ps1')
 const PYTHON = process.env.PDF_TRANSLATOR_PYTHON || 'python'
 
@@ -194,7 +195,8 @@ const SYSTEM_PROMPT = [
   '5. kind=table-cell: translate natural-language words only; keep numeric values, symbols, model IDs, field IDs, codes, and the ordering of enumerated items. Use spaces, not newlines, inside a table cell.',
   '6. kind=figure-text (selectable text in a figure): translate prose and explanatory labels; keep program code, variable names, URLs, numbers, axis ticks, and identifiers unchanged. Preserve line breaks that are present in the source.',
   '7. kind=figure-line (OCR text inside a raster figure): use the caption context and neighbouring lines to infer the intended phrase despite occasional OCR noise. Translate natural-language annotations/labels/comments concisely. If the line is programming code, a data row, a bare number/axis tick, or unintelligible garbage, return that line unchanged. Never invent content.',
-  '8. Do not translate text that is already Chinese. Emit one item for every requested id, even if some translations equal the source.'
+  '8. Do not translate text that is already Chinese. Emit one item for every requested id, even if some translations equal the source.',
+  '9. Some source items contain inline formatting tags <f b="1">, <f i="1">, <f c="#rrggbb">, <f u="URL">, or <f g="page" t="x,y"> around spans. Preserve every such tag and its attributes exactly inside your translated item, wrapping the corresponding translated phrase. Never translate attributes, invent tags, or drop tags. These <f> tags are part of the item text; the outer <item> output format is unchanged.'
 ].join('\n')
 
 function buildUserPrompt(doc, batch) {
@@ -216,7 +218,10 @@ function buildUserPrompt(doc, batch) {
   parts.push('')
   for (const item of batch.items) {
     const attrs = [`id="${item.id}"`, `kind="${item.kind || 'paragraph'}"`]
-    parts.push(`<item ${attrs.join(' ')}>${item.text}</item>`)
+    // For formatted units, send the inline <f> markup in the same translation
+    // request. The model translates and carries formatting once, instead of a
+    // second full pass re-emitting the finished Chinese text just to add tags.
+    parts.push(`<item ${attrs.join(' ')}>${item.richMarkup || item.text}</item>`)
   }
   return parts.join('\n')
 }
@@ -632,7 +637,7 @@ function batchesFor(items, maxChars, maxItems) {
 function buildBatches(doc) {
   const batches = []
   const textUnits = (doc.textUnits || []).filter(u => u.translate !== false && String(u.text || '').trim())
-  const flat = textUnits.filter(u => u.kind !== 'figure-text').map(u => ({ id: u.id, text: u.text, kind: u.kind || 'paragraph', role: u.role }))
+  const flat = textUnits.filter(u => u.kind !== 'figure-text').map(u => ({ id: u.id, text: u.text, kind: u.kind || 'paragraph', role: u.role, richMarkup: u.richMarkup || '' }))
   const chunks = batchesFor(flat, 3400, 22)
   for (const chunk of chunks) {
     const firstIdx = flat.findIndex(x => x.id === chunk[0].id)
@@ -666,7 +671,7 @@ function buildBatches(doc) {
     const capEl = (doc.elements || []).find(e => e.id === fig.captionId)
     const caption = capEl?.text || ''
     const units = textUnits.filter(u => u.kind === 'figure-text' && u.figId === fig.id)
-      .map(u => ({ id: u.id, text: u.text, kind: 'figure-text', role: 'figure-text' }))
+      .map(u => ({ id: u.id, text: u.text, kind: 'figure-text', role: 'figure-text', richMarkup: u.richMarkup || '' }))
     for (const chunk of batchesFor(units, 3200, 18)) {
       batches.push({ kind: 'figure-text', items: chunk, figId: fig.id, contextLabel: fig.label || fig.id, caption, description: `${fig.label || fig.id} 图内矢量文字` })
     }
@@ -958,16 +963,29 @@ export function apply(ctx, pluginConfig = {}) {
     const userPrompt = buildUserPrompt(doc, batch)
     let lastError = null
     const accumulated = new Map()
+    const richAccepted = new Map()
     const originalItems = batch.items.slice()
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const raw = await model.call(SYSTEM_PROMPT, userPrompt, maxTokens)
         const parsed = parseTaggedTranslations(raw, originalItems.map(x => x.id))
-        for (const [id, value] of parsed) {
-          if (value !== undefined) accumulated.set(id, value)
+        for (const item of originalItems) {
+          const value = parsed.get(item.id)
+          if (value === undefined) continue
+          const sourceMarkup = typeof item.richMarkup === 'string' ? item.richMarkup : ''
+          if (sourceMarkup && /<f\b/i.test(sourceMarkup)) {
+            const plain = decodeXmlEntities(value.replace(/<\/?f\b[^>]*>/gi, '')).trim()
+            if (plain || item.kind === 'figure-line') {
+              accumulated.set(item.id, plain)
+              if (validateRichMarkup(value.trim(), plain, sourceMarkup)) richAccepted.set(item.id, value.trim())
+              else richAccepted.delete(item.id)
+            }
+          } else {
+            accumulated.set(item.id, value)
+          }
         }
         const missing = originalItems.filter(x => !accumulated.has(x.id) || (x.kind !== 'figure-line' && !String(accumulated.get(x.id) || '').trim()))
-        if (!missing.length) return accumulated
+        if (!missing.length) return { plain: accumulated, rich: richAccepted }
         lastError = new Error(`模型漏掉或返回了空译文：${missing.map(x => x.id).slice(0, 6).join(', ')}`)
       } catch (error) {
         if (signal.aborted || error?.name === 'AbortError') throw error
@@ -1073,6 +1091,7 @@ export function apply(ctx, pluginConfig = {}) {
       const cache = { ...(previousCache || {}) }
       const translations = {}
       const richTranslations = {}
+      const richCache = { ...(previousRichCache || {}) }
       const saveTranslations = async () => {
         await fsp.writeFile(transPath, JSON.stringify({ translations, richTranslations, meta: { jobId: job.id, model: job.modelLabel, updatedAt: Date.now() } }, null, 2), 'utf8')
       }
@@ -1113,11 +1132,16 @@ export function apply(ctx, pluginConfig = {}) {
         touch(job)
         const parsed = await translateBatch(job.modelClient, doc, batch, maxTokens, signal)
         for (const item of batch.items) {
-          let zh = parsed.get(item.id)
+          let zh = parsed.plain.get(item.id)
           if (zh === undefined) continue
           if (item.kind === 'figure-line' && zh === '') zh = item.text // leave OCR original; renderer treats equal as keep
           translations[item.id] = zh
           cache[item.id] = { hash: sha256(item.text), translation: zh }
+          const markup = parsed.rich.get(item.id)
+          if (markup) {
+            richTranslations[item.id] = markup
+            richCache[item.id] = { hash: sha256(`${item.richMarkup || ''}\u0000${zh}`), markup }
+          }
           job.doneItems += 1
         }
         job.doneBatches += 1
@@ -1125,6 +1149,7 @@ export function apply(ctx, pluginConfig = {}) {
         touch(job)
         await queueIo(async () => {
           await fsp.writeFile(cachePath, JSON.stringify(cache, null, 2), 'utf8')
+          await fsp.writeFile(richCachePath, JSON.stringify(richCache, null, 2), 'utf8')
           await saveTranslations()
         })
       }
@@ -1164,7 +1189,6 @@ export function apply(ctx, pluginConfig = {}) {
       const richBatches = buildRichBatches(doc, translations)
       const richItems = richBatches.flat()
       job.totalItems += richItems.length
-      const richCache = { ...(previousRichCache || {}) }
       const richPending = []
       for (const batch of richBatches) {
         for (const item of batch) {
@@ -1255,12 +1279,26 @@ export function apply(ctx, pluginConfig = {}) {
       await updateStage(job, 'rendering', 94, '回填译文，生成忠实排版 PDF…')
       const render = await runPython(RENDER, ['render', '--doc', docPath, '--translations', transPath, '--outdir', finalDir], signal, 300000)
       job.warnings.push(...(render.warnings || []))
+      // Export an editable, reflowable Word manuscript from the same parsed
+      // document and translation data. It never calls the model and a missing
+      // optional python-docx dependency must not discard the rendered PDF.
+      let docx = null
+      try {
+        docx = await runPython(DOCX_EXPORT, [
+          'export', '--doc', docPath, '--translations', transPath,
+          '--out', join(finalDir, `${analysis.safeTitle}-文献译文.docx`),
+        ], signal, 120000)
+      } catch (error) {
+        if (error?.name === 'AbortError' || signal.aborted) throw error
+        job.warnings.push(`Word 导出失败（PDF 不受影响）：${String(error?.message || error).slice(0, 240)}`)
+      }
       job.result = {
         title: analysis.title,
         outDir: finalDir,
         analysisMarkdown: join(finalDir, `${analysis.safeTitle}-文献解析.md`),
         translatedMarkdown: render.translatedMarkdown,
         translatedPdf: render.translatedPdf,
+        translatedDocx: docx?.docx || '',
         imageDir: join(finalDir, 'image'),
         pdfPageCount: render.pdfPageCount,
         pdfBytes: render.pdfBytes,
@@ -1438,7 +1476,7 @@ export function apply(ctx, pluginConfig = {}) {
   async function reveal(jobId, target) {
     const job = jobs.get(jobId)
     if (!job?.outDir) throw new Error('任务还没有输出目录')
-    const file = target === 'pdf' ? job.result?.translatedPdf : target === 'markdown' ? job.result?.translatedMarkdown : target === 'analysis' ? job.result?.analysisMarkdown : job.outDir
+    const file = target === 'pdf' ? job.result?.translatedPdf : target === 'docx' ? job.result?.translatedDocx : target === 'markdown' ? job.result?.translatedMarkdown : target === 'analysis' ? job.result?.analysisMarkdown : job.outDir
     if (!file) throw new Error('目标文件尚不存在')
     const abs = resolve(file)
     if (!(abs === resolve(job.outDir) || abs.startsWith(resolve(job.outDir) + sep))) throw new Error('只能打开该任务的输出目录')
@@ -1474,7 +1512,7 @@ export function apply(ctx, pluginConfig = {}) {
     const sessionId = String(req.headers[SESSION_HEADER] || url.searchParams.get('session') || '').trim()
     try {
       if (req.method === 'GET' && (sub === '/' || sub === '/health')) {
-        return ok(res, { name: '@accellwind/dsh-pdf-translator', version: '0.1.0', activeJob: activeJobId ? summarize(jobs.get(activeJobId)) : null, recentJobs: [...jobs.values()].slice(-8).reverse().map(summarize) })
+        return ok(res, { name: '@accellwind/dsh-pdf-translator', version: '0.2.0', activeJob: activeJobId ? summarize(jobs.get(activeJobId)) : null, recentJobs: [...jobs.values()].slice(-8).reverse().map(summarize) })
       }
       if (req.method === 'GET' && sub === '/bootstrap') {
         const m = currentSessionModel(sessionId)

@@ -1,7 +1,7 @@
 {
   "name": "@accellwind/dsh-pdf-translator",
-  "version": "0.1.0",
-  "description": "DSH plugin that translates academic PDFs into Chinese Markdown and faithful-layout translated PDFs.",
+  "version": "0.2.0",
+  "description": "DSH plugin that translates academic PDFs into Chinese Markdown, DOCX and faithful-layout translated PDFs.",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -14,7 +14,8 @@
     "index.js",
     "client.js",
     "cordis.patch.yml",
-    "engine",
+    "engine/*.py",
+    "engine/*.ps1",
     "locale/*.json",
     "docs",
     "assets",
@@ -40,6 +41,7 @@
     "chinese",
     "academic",
     "markdown",
+    "docx",
     "pymupdf"
   ],
   "author": "fengmingdian-2",

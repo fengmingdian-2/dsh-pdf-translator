@@ -739,6 +739,7 @@ def analyze(pdf_path: str, outdir: str) -> dict[str, Any]:
     all_figs: list[dict[str, Any]] = []
     all_tables: list[dict[str, Any]] = []
     fig_seq = 0
+    used_fig_ids: set[str] = set()
     table_seq = 0
 
     for pi, page in enumerate(doc):
@@ -761,7 +762,17 @@ def analyze(pdf_path: str, outdir: str) -> dict[str, Any]:
         for f in sorted(figs, key=lambda z: (z["bbox"][1], z["bbox"][0])):
             fig_seq += 1
             token = figure_num_token(f.get("label"), fig_seq)
-            f["id"] = f"fig-{token}"
+            fig_id = f"fig-{token}"
+            # Label-derived ids are preferable, but a paper can contain
+            # several unlabelled image regions on early pages with the same
+            # sequence number as a later captioned "Figure 2". Keep every
+            # region in the document and give collisions a unique suffix.
+            if fig_id in used_fig_ids:
+                fig_id = f"fig-{token}-{fig_seq}"
+            while fig_id in used_fig_ids:
+                fig_id = f"{fig_id}-{fig_seq}"
+            used_fig_ids.add(fig_id)
+            f["id"] = fig_id
             f["pid"] = f"F{fig_seq}"
             f["kind"] = "figure"
             f["page"] = pi + 1

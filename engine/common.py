@@ -141,7 +141,7 @@ def text_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def safe_filename(name: str, max_len: int = 150) -> str:
+def safe_filename(name: str, max_len: int = 80) -> str:
     name = unicodedata.normalize("NFC", str(name)).strip()
     name = name.replace("\r", " ").replace("\n", " ")
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name)
@@ -149,7 +149,12 @@ def safe_filename(name: str, max_len: int = 150) -> str:
     if not name:
         name = "document"
     if len(name) > max_len:
-        name = name[:max_len].rstrip(" .")
+        # Keep enough room for the output folder name plus the longest
+        # generated filename (and still stay under Windows MAX_PATH for
+        # ordinary output roots). A short content hash avoids collisions
+        # between papers whose titles share a long prefix.
+        digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+        name = name[: max_len - 9].rstrip(" .") + "-" + digest
     if name.upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
         name = "_" + name
     return name

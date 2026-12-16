@@ -423,6 +423,7 @@ window.__ModuleLoader__.load({
               job.status === 'completed' && res ? h('div', { style: { marginTop: '10px', display: 'flex', flexWrap: 'wrap', gap: '7px' } },
                 h('button', { type: 'button', style: S.btnSmall, onClick: () => reveal('folder') }, '打开输出文件夹'),
                 h('button', { type: 'button', style: S.btnSmall, onClick: () => reveal('pdf') }, '定位译文 PDF'),
+                res.translatedDocx ? h('button', { type: 'button', style: S.btnSmall, onClick: () => reveal('docx') }, '定位 Word') : null,
                 h('button', { type: 'button', style: S.btnSmall, onClick: () => reveal('markdown') }, '定位翻译稿'),
                 h('button', { type: 'button', style: S.btnSmall, onClick: () => reveal('analysis') }, '定位解析稿')
               ) : null,
@@ -430,6 +431,7 @@ window.__ModuleLoader__.load({
                 h('div', null, `解析稿：${res.analysisMarkdown}`),
                 h('div', null, `翻译稿：${res.translatedMarkdown}`),
                 h('div', null, `译文 PDF：${res.translatedPdf}`),
+                res.translatedDocx ? h('div', null, `Word 译文：${res.translatedDocx}`) : null,
                 h('div', null, `图片目录：${res.imageDir}`)
               ) : null,
               terminal && job.error ? h('div', { style: S.err }, job.error) : null,
