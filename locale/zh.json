@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "PDF 文献翻译",
+    "description": "在 DSH 对话输入框下方打开，把学术 PDF 解析为正文、真实 Markdown 表格与编号图片，并按当前对话模型、其他 DSH 模型或外部 OpenAI 兼容 API 翻译为中文 Markdown 和保留排版、格式、引用链接与图内文字的译文 PDF。翻译时仅向所选模型发送文本批次、图内 OCR 行和上下文；API Key 不写入磁盘，任务数据保存在本机 DSH_HOME。"
+  }
+}

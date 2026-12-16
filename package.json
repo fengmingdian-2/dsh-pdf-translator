@@ -1,0 +1,70 @@
+{
+  "name": "@accellwind/dsh-pdf-translator",
+  "version": "0.1.0",
+  "description": "DSH plugin that translates academic PDFs into Chinese Markdown and faithful-layout translated PDFs.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "engine",
+    "locale/*.json",
+    "docs",
+    "assets",
+    "screenshots.json",
+    "icon.svg",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --check index.js && node --check client.js",
+    "prepublishOnly": "node --check index.js && node --check client.js"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "pdf",
+    "translation",
+    "chinese",
+    "academic",
+    "markdown",
+    "pymupdf"
+  ],
+  "author": "fengmingdian-2",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fengmingdian-2/dsh-pdf-translator.git"
+  },
+  "homepage": "https://github.com/fengmingdian-2/dsh-pdf-translator#readme",
+  "bugs": {
+    "url": "https://github.com/fengmingdian-2/dsh-pdf-translator/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  }
+}

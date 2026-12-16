@@ -1,0 +1,10 @@
+node_modules/
+*.log
+*.tgz
+.DS_Store
+Thumbs.db
+.work/
+**/__pycache__/
+*.pyc
+edge-render-profile/
+文献翻译输出/

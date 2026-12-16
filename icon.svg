@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#eaf4ff"/>
+      <stop offset="1" stop-color="#c9ddff"/>
+    </linearGradient>
+    <linearGradient id="seal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2d7ff9"/>
+      <stop offset="1" stop-color="#1557c7"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#13315c"/>
+  <path d="M16 10h24l9 9v34a2 2 0 0 1-2 2H16a2 2 0 0 1-2-2V12a2 2 0 0 1 2-2z" fill="url(#paper)" stroke="#9ab9ea" stroke-width="1.5"/>
+  <path d="M40 10v8a1 1 0 0 0 1 1h8" fill="#9ab9ea" opacity=".9"/>
+  <g fill="#48689d" opacity=".75">
+    <rect x="20" y="23" width="23" height="2" rx="1"/>
+    <rect x="20" y="28" width="27" height="2" rx="1"/>
+    <rect x="20" y="33" width="19" height="2" rx="1"/>
+    <rect x="20" y="38" width="25" height="2" rx="1"/>
+  </g>
+  <rect x="27" y="35" width="29" height="22" rx="6" fill="url(#seal)" stroke="#b9d5ff" stroke-width="1.4"/>
+  <path d="M35 40l-5 8h4l-1 7 9-9h-5l2-6z" fill="#ffffff"/>
+</svg>

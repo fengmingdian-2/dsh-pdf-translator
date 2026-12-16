@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "PDF paper translation",
+    "description": "Opened from the toolbar below the DSH composer: parse academic PDFs into body text, real Markdown tables and numbered figure images, then translate with the current conversation model, another DSH model, or an external OpenAI-compatible API into Chinese Markdown and a faithful-layout PDF that keeps formatting, citation links and text inside figures. Only text batches, figure OCR lines and context are sent to the selected model; API keys are not written to disk and job data stays under local DSH_HOME."
+  }
+}
