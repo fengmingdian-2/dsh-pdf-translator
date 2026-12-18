@@ -8,6 +8,18 @@
 >
 > The repository is kept only as a postmortem and a written record of lessons learned. The technical documentation and installation notes below are archived for reference and reproduction; this project is not promoted as a practical solution and is no longer actively maintained. For the full lessons, see [LESSONS.md](LESSONS.md) (Chinese); for notes on local small-model translation, see [docs/LOCAL_QWEN_TRANSLATION_NOTES.md](docs/LOCAL_QWEN_TRANSLATION_NOTES.md) (Chinese).
 
+## Project-management lesson: the boss and the foreman
+
+The root cause of this failure was project management, not a single technical bug:
+
+- We started building before surveying mature products, and did not put the full cost of buying/using an existing product versus building our own in front of the boss.
+- We mixed unrelated specialties into one sub-agent. Postmortem writing, development, research and release should be separate assignments, each with its own scope, boundaries, budget and stop conditions.
+- We did not count token usage, time, restarts and user attention as costs, and did not stop when we went over budget.
+- Final documents, naming and irreversible releases were not sent to the boss for final review.
+- We mistook criticism for a stop order and interrupted work that was progressing well. Results come first; check whether a stop was actually requested.
+
+The roles must be clear: **the boss sets goals and authorizes work; the foreman/project manager researches, decomposes, assigns, controls cost, accepts the result and reports back.** See [LESSONS.md](LESSONS.md) for the full postmortem (Chinese).
+
 ## Archive: what it tried to do
 
 Translate academic PDFs into Chinese Markdown and a faithful-layout translated PDF. Body text, tables, figures, captions, text inside figures, inline styling and citation links are preserved where possible. The feature descriptions and figures below come from sample-paper validation during development; they are recorded for the postmortem and do not mean arbitrary PDFs are handled reliably.

@@ -1,6 +1,6 @@
 {
   "name": "reinventing-the-translation-wheel",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "我重复制造了一个翻译轮子——重复造轮子的经典案例（DSH PDF 翻译插件·反面教材，不推荐使用）",
   "type": "module",
   "main": "./index.js",
