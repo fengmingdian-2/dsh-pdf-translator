@@ -1,7 +1,7 @@
 {
-  "name": "@accellwind/dsh-pdf-translator",
-  "version": "0.2.0",
-  "description": "DSH plugin that translates academic PDFs into Chinese Markdown, DOCX and faithful-layout translated PDFs.",
+  "name": "reinventing-the-translation-wheel",
+  "version": "0.3.0",
+  "description": "我重复制造了一个翻译轮子——重复造轮子的经典案例（DSH PDF 翻译插件·反面教材，不推荐使用）",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -13,6 +13,7 @@
   "files": [
     "index.js",
     "client.js",
+    "diagnostics.js",
     "cordis.patch.yml",
     "engine/*.py",
     "engine/*.ps1",
@@ -23,11 +24,12 @@
     "icon.svg",
     "README.md",
     "README.en.md",
+    "LESSONS.md",
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --check index.js && node --check client.js",
-    "prepublishOnly": "node --check index.js && node --check client.js"
+    "test": "node --check index.js && node --check client.js && node --check diagnostics.js",
+    "prepublishOnly": "node --check index.js && node --check client.js && node --check diagnostics.js"
   },
   "engines": {
     "dsh": "^0.3.0-rc.2"
@@ -41,18 +43,20 @@
     "chinese",
     "academic",
     "markdown",
-    "docx",
-    "pymupdf"
+    "pymupdf",
+    "postmortem",
+    "reinventing-the-wheel",
+    "negative-example"
   ],
   "author": "fengmingdian-2",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/fengmingdian-2/dsh-pdf-translator.git"
+    "url": "git+https://github.com/fengmingdian-2/reinventing-the-translation-wheel.git"
   },
-  "homepage": "https://github.com/fengmingdian-2/dsh-pdf-translator#readme",
+  "homepage": "https://github.com/fengmingdian-2/reinventing-the-translation-wheel#readme",
   "bugs": {
-    "url": "https://github.com/fengmingdian-2/dsh-pdf-translator/issues"
+    "url": "https://github.com/fengmingdian-2/reinventing-the-translation-wheel/issues"
   },
   "publishConfig": {
     "access": "public"

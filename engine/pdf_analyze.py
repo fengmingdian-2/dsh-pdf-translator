@@ -682,6 +682,17 @@ def figure_num_token(label: str | None, n: int) -> str:
             return m.group(1).upper()
     return str(n)
 
+def cluster_lines_by_column(line_boxes: list[list[float]], tolerance: float = 25.0) -> list[list[int]]:
+    """Group line indexes by their left edge so mixed-column blocks can be split."""
+    groups: list[list[Any]] = []
+    for i in sorted(range(len(line_boxes)), key=lambda j: (line_boxes[j][0], line_boxes[j][1])):
+        x0 = float(line_boxes[i][0])
+        if groups and abs(x0 - float(groups[-1][0])) <= tolerance:
+            groups[-1][1].append(i)
+        else:
+            groups.append([x0, [i]])
+    return [sorted(indices, key=lambda j: (line_boxes[j][1], line_boxes[j][0])) for _, indices in groups]
+
 
 def analyze(pdf_path: str, outdir: str) -> dict[str, Any]:
     os.makedirs(outdir, exist_ok=True)
@@ -935,34 +946,56 @@ def analyze(pdf_path: str, outdir: str) -> dict[str, Any]:
             texts = [b for b in figure_texts if b["figId"] == f["id"]]
             texts.sort(key=lambda b: (round(b["bbox"][1] / 4.0), b["bbox"][0]))
             for b in texts:
-                preserve = should_preserve_figure_lines(b["rawLines"])
-                txt = join_lines(b["rawLines"], preserve=preserve)
+                raw_lines = list(b["rawLines"])
+                line_boxes = list(b["lineBoxes"])
+                keep_as_figure_text = True
+                # PyMuPDF can merge a right-column body paragraph with a
+                # left-column figure caption into one block. If the dominant
+                # line column lies outside the detected figure, keep that
+                # dominant column as a normal paragraph in the same v-slot
+                # (stable translation id), and leave the caption untouched.
+                if (b["bbox"][2] - b["bbox"][0]) >= 0.55 * W and len(line_boxes) >= 4:
+                    columns = cluster_lines_by_column(line_boxes)
+                    if len(columns) >= 2:
+                        main = max(columns, key=len)
+                        if len(main) >= 3:
+                            main_bbox = union_rects([line_boxes[i] for i in main])
+                            if not rect_contains(f["bbox"], main_bbox, pad=0.8):
+                                keep_as_figure_text = False
+                                raw_lines = [raw_lines[i] for i in main]
+                                line_boxes = [line_boxes[i] for i in main]
+                                b = dict(b)
+                                b["bbox"] = main_bbox
+                preserve = should_preserve_figure_lines(raw_lines) if keep_as_figure_text else False
+                txt = join_lines(raw_lines, preserve=preserve)
                 txt = re.sub(r"[ \t]+", " ", txt).strip()
                 if not txt:
                     continue
                 render_bbox = list(b["bbox"])
-                for ibox in icon_boxes:
-                    y_ov = min(render_bbox[3], ibox[3]) - max(render_bbox[1], ibox[1])
-                    if y_ov > 0.8 and ibox[0] >= render_bbox[0] - 10 and ibox[2] > render_bbox[0] and ibox[2] - render_bbox[0] < 25:
-                        render_bbox[0] = max(render_bbox[0], ibox[2] + 0.8)
+                if keep_as_figure_text:
+                    for ibox in icon_boxes:
+                        y_ov = min(render_bbox[3], ibox[3]) - max(render_bbox[1], ibox[1])
+                        if y_ov > 0.8 and ibox[0] >= render_bbox[0] - 10 and ibox[2] > render_bbox[0] and ibox[2] - render_bbox[0] < 25:
+                            render_bbox[0] = max(render_bbox[0], ibox[2] + 0.8)
                 uid = f"v{len(docout['textUnits']) + 1:04d}"
                 unit = {
                     "id": uid,
-                    "kind": "figure-text",
-                    "role": "figure-text",
+                    "kind": "figure-text" if keep_as_figure_text else "paragraph",
+                    "role": "figure-text" if keep_as_figure_text else "paragraph",
                     "text": txt,
                     "page": pi + 1,
                     "bbox": b["bbox"],
                     "renderBBox": rect_list(render_bbox),
-                    "origRects": b["lineBoxes"] if preserve else [b["bbox"]],
-                    "bboxMode": "lines" if preserve else "block",
+                    "origRects": line_boxes if keep_as_figure_text and preserve else [b["bbox"]],
+                    "bboxMode": "lines" if keep_as_figure_text and preserve else "block",
                     "size": b["size"],
                     "fonts": b["fonts"],
-                    "figId": f["id"],
                     "translate": True,
-                    "richMarkup": b.get("richMarkup", ""),
+                    "richMarkup": b.get("richMarkup", "") if keep_as_figure_text else "",
                 }
-                f["innerUnitIds"].append(uid)
+                if keep_as_figure_text:
+                    unit["figId"] = f["id"]
+                    f["innerUnitIds"].append(uid)
                 docout["textUnits"].append(unit)
 
         all_figs_figs = figs

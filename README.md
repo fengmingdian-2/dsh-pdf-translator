@@ -1,17 +1,27 @@
-# PDF 文献翻译（DSH 插件）
+# 我重复制造了一个翻译轮子——重复造轮子的经典案例
 
 [English](README.en.md) | 中文
 
-将学术 PDF 翻译成中文 Markdown、可编辑重排的 Word（DOCX）和保留原排版的译文 PDF：正文、表格、插图、图注、图内文字、行内格式与引用链接都尽量保留。
+> **反面教材 · 不推荐使用**
+>
+> 这是一个 DSH PDF 翻译插件的失败自研经历复盘，不是被推荐的翻译工具。作者在没有充分调研现成产品的情况下，花了约三天和约 66 元（28 + 38 元，据项目作者记录），从零实现 PDF 解析、翻译与回填；最终速度、准确度和排版美观度都不如成熟产品，时间和调试成本也更高。**如果你只是想翻译 PDF，请直接使用 [Doc2X](https://doc2x.noedgeai.com/)、[PDF2zh / BabelDOC](https://github.com/PDFMathTranslate/PDFMathTranslate)、[MinerU](https://github.com/opendatalab/MinerU) 等成熟产品，不要安装本项目。**
+>
+> 本仓库仅作为复盘与经验记录保留：下面的技术文档与安装说明用于存档和复现实验，项目不再被推荐为实际翻译方案，也不再积极维护。完整教训见 [LESSONS.md](LESSONS.md)，本地小模型翻译笔记见 [docs/LOCAL_QWEN_TRANSLATION_NOTES.md](docs/LOCAL_QWEN_TRANSLATION_NOTES.md)。
+
+## 存档：它原本想做什么
+
+将学术 PDF 翻译成中文 Markdown 和保留原排版的译文 PDF：正文、表格、插图、图注、图内文字、行内格式与引用链接都尽量保留。以下功能描述与指标来自开发时的样本验证，仅用于复盘，不代表可以稳定处理任意 PDF。
 
 ![译文 PDF 第一页：彩色引用、加粗标题与中文摘要](docs/preview-page1.png)
 
-## 安装
+## 安装（仅存档）
+
+> 再次提醒：本项目不推荐实际使用。若仍要复现，见下方命令；旧 npm 包 `@accellwind/dsh-pdf-translator` 已弃用（deprecated），请勿再安装。
 
 要求 DeepSeek Harness (DSH) `>=0.3.0-rc.2`。
 
 ```sh
-dsh plugin --profile web add @accellwind/dsh-pdf-translator
+dsh plugin --profile web add reinventing-the-translation-wheel
 ```
 
 安装后在 DSH Web 对话输入框下方的工具栏点击 **译 · 文献翻译**，选择 PDF、输出目录、模型和推理强度后开始。也可从 DSH 插件市场的条目安装。
@@ -19,13 +29,13 @@ dsh plugin --profile web add @accellwind/dsh-pdf-translator
 本地开发安装：
 
 ```sh
-git clone https://github.com/fengmingdian-2/dsh-pdf-translator.git
-dsh plugin --profile web add file:./dsh-pdf-translator
+git clone https://github.com/fengmingdian-2/reinventing-the-translation-wheel.git
+dsh plugin --profile web add file:./reinventing-the-translation-wheel
 ```
 
 ### 运行要求
 
-- 可执行的 `python`，并安装 `pymupdf`、`Pillow` 与 `python-docx`（缺少 `python-docx` 时仍生成 PDF，但 Word 导出会记警告并跳过）。
+- 可执行的 `python`，并安装 `pymupdf` 与 `Pillow`。
 - Windows 内置英文 OCR（`en-US` 识别器）用于位图插图与图中的内嵌位图；非 Windows 环境仍可翻译正文与矢量图内文字，但位图内文字不会被 OCR。
 - 翻译通过用户选择的模型进行，因此需要可用的 DSH 模型，或外部 OpenAI 兼容 API 的 Base URL、模型名与 Key。
 
@@ -34,8 +44,9 @@ dsh plugin --profile web add file:./dsh-pdf-translator
 1. `<标题>-文献解析.md`：正文、标题、图注、真实 Markdown 表格、`image/fig-*.png` 图片和图表索引；图内文字（矢量文字或 OCR）另列。
 2. `<标题>-文献解析-文献翻译.md`：上下文中文译文；图处只保留编号占位，不嵌入图片；表格为真正的 Markdown 表格。
 3. `<标题>-文献翻译.pdf`：以原 PDF 为底稿，在对应正文区块、图注、表格框与图内位置回填中文。页面尺寸、页数、图片与原排版框架保留。
-4. `<标题>-文献译文.docx`：**可编辑、自动重排**的 Word 译文；保留标题层级、段落、行内粗体/斜体/颜色、外部超链接、插图与识别出的表格。它不是固定页面版式的 PDF 镜像；未识别为真实表格的图表区域以原图嵌入，内部文献引用在 Word 中仅保留颜色/下划线，不做页内跳转。
-5. `image/`：按图号保存的原图（`fig-1.png`、`fig-2.png`、`fig-3.png`、`fig-A1.png` 等）。
+4. `image/`：按图号保存的原图（`fig-1.png`、`fig-2.png`、`fig-3.png`、`fig-A1.png` 等）。
+
+每个任务（成功、失败或取消）都会把诊断信息写入输出目录的 `.work/diagnostics.json`；若失败发生在输出目录建立前，则写入插件数据目录的 `jobs/<jobId>/diagnostics.json`。任务运行中、失败、取消或完成后，都可在面板点击「导出诊断日志」下载 `pdf-translator-<jobId>.json`。诊断包含状态、阶段、错误、耗时、用量、警告和最近事件，不包含 API Key、请求头、提示词或原文/译文正文。
 
 译文 PDF 中保留了加粗、斜体、原色、外部链接与文内引用跳转；图内方框、底色与小图标也会保留。
 
@@ -45,18 +56,22 @@ dsh plugin --profile web add file:./dsh-pdf-translator
 
 打开面板时会读取本对话当前选用的 DSH 模型。默认「当前对话模型（默认）」直接通过 DSH 的 `llm` 服务调用，无需在插件里填写 API Key。
 
+**本地模型建议**：若想使用本地模型，建议先在 DSH 的「设置 → 模型」中把本地模型接入 DSH，再回到本面板选择「其他 DSH 模型」。这样只需在下拉框里选择 provider / model，不必每次填写 Base URL、模型名和外部 API Key。若直接用「外部 API」对接本机或无需鉴权的模型（如本机 Ollama），API Key 可以留空。
+
+**本机轻量模式（质量优先）**：当翻译走本机路由时（外部 API 的 Base URL 主机为 `127.0.0.1`、`localhost` 或 `::1`，或 DSH/session provider 为 `ollama` 等明显的本机 provider），插件会自动把稳定文档前缀缩短到约 1,500 字符。本机模式采用“纯文本主翻译 + 极小批次格式恢复”：主翻译使用小批次（正文最多约 10 项、3400 字符）且不发送 `<f>` 标签；主翻译完成后，再运行独立的格式恢复：多 item 批次每批最多约 2 项、`source+translation` 约 1200 字符，单个超长单元允许以 1 项单独成批参与恢复（单 item 安全上限 4000 字符，超过才保留纯文本）；严格校验只插入标签、不改动译文文字（不允许改字容差）。恢复成功则译文保留对应格式；失败或单 item 超过 4000 字符的单元保留纯文本并记录警告，任务仍会完成，忠实排版 PDF 照常生成。本地纯文本缓存带策略版本 `local-v2`，旧本地错误缓存不会被复用；云端路由保持约 14,000 字符前缀、原有批次大小和 `<f>` 一轮翻译+宽容恢复流程。该判断自动完成，不写入设置，面板没有单独开关。
+
 也可选择：
 
 - **其他 DSH 模型**：从已配置的 provider / model 目录选择；
 - **外部 API（OpenAI 兼容）**：填 Base URL、API Key、模型名，并选择 **Chat Completions**（`/chat/completions`）或 **OpenAI Responses**（`/responses`，适合 gpt-5/6 等）。Responses 模式由插件直连并发送 `prompt_cache_key`，可绕过 DSH 转发层。Key 仅保存在当前 DSH 进程内存，不写入设置文件；也可用环境变量 `PDF_TRANSLATOR_API_KEY`。
-- **推理强度可选**：面板下方可选「自动（默认：低强度）」「关闭思考（off）」「低」「中」「高」「跟随当前对话设置」。DSH 路由会按所选模型支持的实际档位取最接近值。自动优先 `low`，兼顾速度与翻译质量；`off` 最快，但复杂段落/术语一致性可能略逊；高难度论文建议 `medium` 或 `high`。
+- **推理强度可选**：面板下方可选「自动（默认：低强度）」「关闭思考（off）」「低」「中」「高」「跟随当前对话设置」。DSH 路由会按所选模型支持的实际档位取最接近值。自动优先 `low`，兼顾速度与翻译质量；`off` 最快，但复杂段落/术语一致性可能略逊；高难度论文建议 `medium` 或 `high`。外部 **Chat Completions** 模式选择「关闭思考（off）」时会发送 `reasoning_effort: "none"`（适配 Ollama 的 Qwen3.5 等默认思考模型）；若接口不支持该字段，会自动重试为不带该字段的请求。
 - **并发与缓存诊断**：默认并发 3，首请求先预热缓存前缀再并发，遇限流可降到 1。面板显示请求数、未缓存输入、缓存命中数与命中率、输出与推理 tokens；任务完成后写入 `.work/usage.json`。DSH 路由会把当前会话标识作为 `prompt_cache_key`；所有路由都发送约 1.4 万字符的稳定文档前缀，便于供应商复用前缀缓存。
 
 ## 处理策略
 
 - **解析**：PyMuPDF 按文字块坐标、字号、粗体、分栏与图片/绘图区域解析；ML4H 样式的 5pt 行号从正文抽取时去掉（PDF 里仍保留）。图注被 PDF 拆成相邻块时合并。
 - **翻译**：按文档顺序与上下文分批，要求模型按固定 `<item id="…">` 标签返回每一项；每批校验 id 完整性与空译文，漏项自动重试；结果写入缓存，重启后同一文件可续用未变译文。
-- **行内格式与超链接**：从原文 span 抽取粗体、斜体、颜色、外部 URI 与文内引用跳转目标。新版优先把 `<f …>…</f>` 标签随正文翻译**一次输出**并校验链接目标，省掉重复生成整段译文的主要开销；仅校验失败的单元才进入第二遍格式重试或回退纯文本。缓存中的旧纯译文仍可复用，并按旧流程补格式。PDF 中粗体、斜体、原色和可点击链接均重建；Word 中同样保留行内样式和外部超链接。
+- **行内格式与超链接**：从原文 span 抽取粗体、斜体、颜色、外部 URI 与文内引用跳转目标。新版优先把 `<f …>…</f>` 标签随正文翻译**一次输出**并校验链接目标，省掉重复生成整段译文的主要开销；仅校验失败的单元才进入第二遍格式重试或回退纯文本。缓存中的旧纯译文仍可复用，并按旧流程补格式。PDF 中粗体、斜体、原色和可点击链接均重建。
 - **PDF 回填**：先用仅删文字的 redaction 移除原文，再在相应区块内写入中文。正文/图注默认宋体，行内粗体用微软雅黑粗体，斜体用楷体，标题用黑体；逐项自动缩小字号直到放得下；仍放不下的区块保留原文并记入警告，绝不盖住相邻区块。
 - **表格**：横向规则线的真表格被解析为矩形数据（表头、列坐标、行高），Markdown 输出真实表格，PDF 在表格原框内以中文重排。图片中的表格式插图按图片处理。
 - **图内文字**：
@@ -70,7 +85,7 @@ dsh plugin --profile web add file:./dsh-pdf-translator
 - 面向有文本层的数字型 PDF；纯扫描整页目前不做整页 OCR 重建，会在任务中报错或给出提示。
 - 文档模型依赖版式启发式：分栏、标题、图注、带横线表格在样本论文上验证；特殊出版社模板可能需要在任务警告中人工复核。
 - 图内 OCR 对极小字、彩色底图、复杂表格的识别有限；译文放不下时保留英文原文，不保证每个像素级文字都被替换。
-- Markdown 译稿保留文字与表格，但颜色、加粗/斜体样式与链接只在译文 PDF 与 Word 中重建。Word 是可编辑重排文档，不保证原版式；大块表格式插图仍是原图，内部引用不做 Word 页内跳转。
+- Markdown 译稿保留文字与表格，但颜色、加粗/斜体样式与链接只在译文 PDF 中重建；大块表格式插图仍是原图。
 - 翻译质量与速度取决于所选模型；长文会分成多个批次，任务时间从几十秒到数分钟不等。关闭面板不会中断后台任务。
 - 在示例论文（18 页、4 幅图、2 个表格、118 个含格式的文字单元）上验证：118/118 个格式单元成功；原文与译文的 43 个不同链接目标完全一致；P8 低位报告图内文字完成 OCR 回填。
 

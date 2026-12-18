@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@accellwind/dsh-pdf-translator',
+  id: 'reinventing-the-translation-wheel',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -33,6 +33,7 @@ window.__ModuleLoader__.load({
       try {
         res = await fetch(API + path, { ...init, method, headers, body })
       } catch (error) {
+        if (error?.name === 'AbortError') throw error
         throw new Error(`无法连接本地翻译服务：${error?.message || String(error)}`)
       }
       const payload = await res.json().catch(() => null)
@@ -158,9 +159,14 @@ window.__ModuleLoader__.load({
       const [providerLoading, setProviderLoading] = useState(false)
       const [providersLoaded, setProvidersLoaded] = useState(false)
       const [uploading, setUploading] = useState(false)
+      const [picking, setPicking] = useState(false)
+      const [exporting, setExporting] = useState(false)
+      const [clearing, setClearing] = useState('')
+      const [cacheFeedback, setCacheFeedback] = useState(null)
       const [starting, setStarting] = useState(false)
       const [job, setJob] = useState(null)
       const fileRef = useRef(null)
+      const pickAbortRef = useRef(null)
 
       useEffect(() => {
         let cancelled = false
@@ -190,6 +196,11 @@ window.__ModuleLoader__.load({
         const onKey = (e) => { if (e.key === 'Escape') publish({ open: false }) }
         window.addEventListener('keydown', onKey)
         return () => window.removeEventListener('keydown', onKey)
+      }, [])
+
+      // Closing the panel cancels a still-open native folder chooser.
+      useEffect(() => () => {
+        try { pickAbortRef.current?.abort() } catch { /* ignore */ }
       }, [])
 
       const loadProviders = useCallback(async () => {
@@ -280,6 +291,24 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const pickFolder = async () => {
+        if (picking) return
+        setPicking(true)
+        setError('')
+        const controller = new AbortController()
+        pickAbortRef.current = controller
+        try {
+          const data = await api('/pick', sessionId, { method: 'POST', body: '{}', signal: controller.signal })
+          if (data?.path) setOutputDir(data.path)
+        } catch (err) {
+          if (err?.name === 'AbortError') return
+          setError(String(err.message || err))
+        } finally {
+          if (pickAbortRef.current === controller) pickAbortRef.current = null
+          setPicking(false)
+        }
+      }
+
       const cancel = async () => {
         if (!job) return
         try {
@@ -294,6 +323,64 @@ window.__ModuleLoader__.load({
         catch (err) { setError(String(err.message || err)) }
       }
 
+      const exportDiagnostics = async () => {
+        if (!job || exporting) return
+        setExporting(true)
+        setError('')
+        try {
+          const data = await api(`/jobs/${encodeURIComponent(job.id)}/report`, sessionId)
+          const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+          const url = URL.createObjectURL(blob)
+          const link = document.createElement('a')
+          link.href = url
+          link.download = `pdf-translator-${job.id}.json`
+          document.body.appendChild(link)
+          link.click()
+          link.remove()
+          setTimeout(() => { try { URL.revokeObjectURL(url) } catch { /* ignore */ } }, 1000)
+        } catch (err) {
+          setError(String(err.message || err))
+        } finally {
+          setExporting(false)
+        }
+      }
+
+      const clearCaches = async (mode) => {
+        if (clearing) return
+        if (running || starting) {
+          setCacheFeedback({ text: '有翻译任务正在运行或启动中，请等待结束后再清理缓存。', error: true })
+          return
+        }
+        if (mode === 'current' && !job) {
+          setCacheFeedback({ text: '当前没有可清理的任务。', error: true })
+          return
+        }
+        const confirmed = window.confirm(mode === 'current'
+          ? '确定清理本次翻译缓存吗？\n\n将删除该任务输出目录下的 .work 工作目录（分析/缓存/中间文件），以及若为上传副本的 PDF。\n不会删除最终翻译 PDF、Markdown、图片或原始 PDF。'
+          : '确定清理既往所有翻译缓存吗？\n\n将删除插件 uploads 下的上传 PDF 副本、jobs 下的历史任务目录，以及已知输出目录中带有插件缓存的 .work 目录。\n不会删除最终翻译 PDF、Markdown、图片或原始 PDF。')
+        if (!confirmed) return
+        setClearing(mode)
+        setCacheFeedback(null)
+        try {
+          const data = await api(mode === 'current' ? '/cache/clear-current' : '/cache/clear-all', sessionId, {
+            method: 'POST',
+            body: JSON.stringify(mode === 'current' ? { jobId: job.id } : {}),
+          })
+          const mb = (Number(data?.freedBytes) || 0) / (1024 * 1024)
+          const skipped = Array.isArray(data?.skipped) ? data.skipped.length : 0
+          const errors = Array.isArray(data?.errors) ? data.errors.length : 0
+          let text = `已清理 ${fmtNumber(data?.removedFiles || 0)} 个文件，释放约 ${mb.toFixed(2)} MB。最终翻译 PDF、Markdown 与图片未删除。`
+          if (mode === 'current' && data?.uploadRemoved) text += ' 上传的 PDF 副本已删除，重新翻译需重新选择 PDF。'
+          if (skipped) text += ` 跳过 ${skipped} 项。`
+          if (errors) text += ` ${errors} 项失败：${data.errors.slice(0, 2).join('；')}`
+          setCacheFeedback({ text, error: errors > 0 })
+        } catch (err) {
+          setCacheFeedback({ text: `清理失败：${String(err.message || err)}`, error: true })
+        } finally {
+          setClearing('')
+        }
+      }
+
       if (loading) {
         return h('div', { style: S.overlay, onMouseDown: (e) => { if (e.target === e.currentTarget) publish({ open: false }) } },
           h('div', { style: S.modal, role: 'dialog', 'aria-modal': 'true', 'aria-label': 'PDF 文献翻译' }, h('div', { style: S.sub }, '正在读取当前对话模型与插件设置…'))
@@ -305,6 +392,7 @@ window.__ModuleLoader__.load({
       const terminal = job && !['queued', 'running'].includes(job.status)
       const res = job?.status === 'completed' ? job.result : null
       const warnings = Array.isArray(job?.warnings) ? job.warnings : []
+      const canPickFolder = boot?.canPickFolder === true
 
       return h('div', { style: S.overlay, onMouseDown: (e) => { if (e.target === e.currentTarget) publish({ open: false }) } },
         h('div', { style: S.modal, role: 'dialog', 'aria-modal': 'true', 'aria-label': 'PDF 文献翻译', onMouseDown: (e) => e.stopPropagation() },
@@ -325,9 +413,15 @@ window.__ModuleLoader__.load({
               h('input', { ref: fileRef, type: 'file', accept: '.pdf,application/pdf', style: { display: 'none' }, onChange: chooseFile })
             ),
             h('div', { style: S.help }, '“选择 PDF…”会把文件副本保存到 DSH 的本机插件数据目录；也可以直接粘贴本机路径。'),
-            h('label', { style: { ...S.label, marginTop: '11px' } }, '输出根目录'),
-            h('input', { style: S.input, value: outputDir, placeholder: boot?.defaultOutputRoot || '', onChange: (e) => setOutputDir(e.target.value), disabled: running }),
-            h('div', { style: S.help }, '在该目录下新建以论文标题命名的子文件夹，写入解析稿、翻译稿、译文 PDF 和 image/。')
+            h('label', { style: { ...S.label, marginTop: '11px' }, htmlFor: 'pdf-translator-outdir' }, '输出根目录'),
+            h('div', { style: S.row },
+              h('input', { id: 'pdf-translator-outdir', style: { ...S.input, flex: 1 }, value: outputDir, placeholder: boot?.defaultOutputRoot || '', onChange: (e) => setOutputDir(e.target.value), disabled: running }),
+              canPickFolder ? h('button', { type: 'button', style: S.btn, onClick: pickFolder, disabled: running || picking }, picking ? '选择中…' : '选择文件夹…') : null
+            ),
+            h('div', { style: S.help }, '在该目录下新建以论文标题命名的子文件夹，写入解析稿、翻译稿、译文 PDF 和 image/。'),
+            boot && !canPickFolder ? h('div', { style: S.help }, boot.directoryPicker === 'browse'
+              ? '当前 DSH 使用内置目录浏览模式（通常为远程或无法访问本机桌面的会话），本面板无法调起系统文件夹对话框；请直接填写上面的路径。'
+              : '当前 DSH 未提供本机目录选择能力；请直接填写上面的路径。') : null
           ),
           h('div', { style: S.section },
             h('div', { style: S.label }, '② 翻译模型（开始前请确认）'),
@@ -368,6 +462,10 @@ window.__ModuleLoader__.load({
               ),
               h('div', { style: S.help }, 'Base URL 可写到 /v1 或完整 endpoint。若 DSH 中的外部供应商显示为 openai-responses，建议选 Responses 直连以绕过 DSH 转发并启用缓存键；Chat 模式也使用同一稳定长前缀。')
             ),
+            h('div', { style: { ...S.info, marginTop: '10px', lineHeight: 1.6 } },
+              h('strong', { style: { color: C.text, fontWeight: 600 } }, '本地模型建议：'),
+              '如果要用本地模型，建议先在 DSH 的「设置 → 模型」中接入本地模型，再回到本面板选择「其他 DSH 模型」，这样不必每次填写 Base URL、模型名和外部 API Key。若直接用「外部 API」对接本机或无需鉴权的模型（如本机 Ollama），API Key 可以留空。本机路由会自动启用质量优先的轻量模式：主翻译保持小批次、仅发送纯文本；主翻译完成后再用极小批次严格恢复行内格式（多 item 批量最多约 2 项/1200 字符，超长单元可单独成批，单 item 上限 4000 字符；只插标签不改字）。恢复成功则保留行内粗体/颜色/链接样式，失败则保留纯文本，忠实排版 PDF 仍会生成；云端路由保持原有格式恢复。'
+            ),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '9px', flexWrap: 'wrap', marginTop: '11px', paddingTop: '10px', borderTop: `1px solid ${C.border}` } },
               h('label', { style: { fontSize: '12px', fontWeight: 600 } }, '并发请求数'),
               h('select', { style: { ...S.input, width: '76px', padding: '5px 7px' }, value: concurrency, disabled: running, onChange: (e) => setConcurrency(Number(e.target.value)) },
@@ -382,7 +480,7 @@ window.__ModuleLoader__.load({
                 h('option', { value: 'high' }, '高（较慢、质量更稳）'),
                 h('option', { value: 'conversation' }, '跟随当前对话设置')
               ),
-              h('span', { style: S.help, marginTop: 0 }, '自动优先 low，模型不支持时回退可用档位（优先 medium/minimal/off/high）。off 最快；高密度术语/复杂图表可改中或高。并发默认 3，遇限流可降为 1。')
+              h('span', { style: S.help, marginTop: 0 }, '自动优先 low，模型不支持时回退可用档位（优先 medium/minimal/off/high）。off 最快；高密度术语/复杂图表可改中或高。外部 Chat Completions 选 off 会发送 reasoning_effort="none"（适配 Ollama Qwen3.5），不支持的服务自动回退为不带该字段。并发默认 3，遇限流可降为 1。')
             )
           ),
           h('div', { style: S.section },
@@ -393,6 +491,7 @@ window.__ModuleLoader__.load({
               ),
               h('div', { style: S.row },
               jobActive ? h('button', { type: 'button', style: { ...S.btn, color: C.error, borderColor: C.error }, onClick: cancel }, '取消任务') : stopping ? h('button', { type: 'button', style: { ...S.btn, opacity: .6, cursor: 'default' }, disabled: true }, '正在停止…') : null,
+                job ? h('button', { type: 'button', style: S.btn, onClick: exportDiagnostics, disabled: exporting }, exporting ? '导出中…' : '导出诊断日志') : null,
                 h('button', { type: 'button', style: { ...S.btnPrimary, opacity: running || starting || uploading ? .62 : 1, cursor: running || starting || uploading ? 'not-allowed' : 'pointer' }, disabled: running || starting || uploading, onClick: start }, starting ? '正在启动…' : stopping ? '正在停止…' : jobActive ? '翻译进行中…' : '开始翻译')
               )
             ),
@@ -423,7 +522,6 @@ window.__ModuleLoader__.load({
               job.status === 'completed' && res ? h('div', { style: { marginTop: '10px', display: 'flex', flexWrap: 'wrap', gap: '7px' } },
                 h('button', { type: 'button', style: S.btnSmall, onClick: () => reveal('folder') }, '打开输出文件夹'),
                 h('button', { type: 'button', style: S.btnSmall, onClick: () => reveal('pdf') }, '定位译文 PDF'),
-                res.translatedDocx ? h('button', { type: 'button', style: S.btnSmall, onClick: () => reveal('docx') }, '定位 Word') : null,
                 h('button', { type: 'button', style: S.btnSmall, onClick: () => reveal('markdown') }, '定位翻译稿'),
                 h('button', { type: 'button', style: S.btnSmall, onClick: () => reveal('analysis') }, '定位解析稿')
               ) : null,
@@ -431,7 +529,6 @@ window.__ModuleLoader__.load({
                 h('div', null, `解析稿：${res.analysisMarkdown}`),
                 h('div', null, `翻译稿：${res.translatedMarkdown}`),
                 h('div', null, `译文 PDF：${res.translatedPdf}`),
-                res.translatedDocx ? h('div', null, `Word 译文：${res.translatedDocx}`) : null,
                 h('div', null, `图片目录：${res.imageDir}`)
               ) : null,
               terminal && job.error ? h('div', { style: S.err }, job.error) : null,
@@ -442,6 +539,19 @@ window.__ModuleLoader__.load({
                 )
               ) : null
             ) : null
+          ),
+          h('div', { style: S.section },
+            h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } },
+              h('div', null,
+                h('div', { style: { ...S.label, marginBottom: 0 } }, '缓存清理'),
+                h('div', { style: { ...S.help, marginTop: '2px' } }, '仅清理分析/翻译缓存（.work）、历史任务目录与上传副本；不会删除最终翻译 PDF、Markdown、图片或原始 PDF。')
+              ),
+              h('div', { style: S.row },
+                h('button', { type: 'button', style: { ...S.btn, opacity: running || starting || clearing || !job ? .55 : 1, cursor: running || starting || clearing || !job ? 'not-allowed' : 'pointer' }, disabled: running || starting || !!clearing || !job, onClick: () => clearCaches('current') }, clearing === 'current' ? '清理中…' : '清理本次翻译缓存'),
+                h('button', { type: 'button', style: { ...S.btn, opacity: running || starting || clearing ? .55 : 1, cursor: running || starting || clearing ? 'not-allowed' : 'pointer' }, disabled: running || starting || !!clearing, onClick: () => clearCaches('all') }, clearing === 'all' ? '清理中…' : '清理既往所有翻译缓存')
+              )
+            ),
+            cacheFeedback ? h('div', { style: cacheFeedback.error ? S.err : S.info, role: cacheFeedback.error ? 'alert' : 'status' }, cacheFeedback.text) : null
           ),
           h('div', { style: { ...S.help, marginTop: '11px' } }, '提示：关闭面板不会中断已在运行的任务；可从输入框下方再次打开查看进度。')
         )
@@ -469,7 +579,7 @@ window.__ModuleLoader__.load({
 
     let ctxSessionProvider = null
     return {
-      name: '@accellwind/dsh-pdf-translator',
+      name: 'reinventing-the-translation-wheel',
       inject: ['slots'],
       apply(ctx) {
         ctxSessionProvider = () => {

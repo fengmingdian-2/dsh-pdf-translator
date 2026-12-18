@@ -1,5 +1,5 @@
 /**
- * @accellwind/dsh-pdf-translator — Host half.
+ * reinventing-the-translation-wheel — Host half.
  *
  * A local PDF parsing + academic translation pipeline.  The Host owns:
  *   - the HTTP bridge used by the in-UI panel (loopback only, write-intent header);
@@ -12,16 +12,16 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync as requireFsRenameSync, rmSync, unlinkSync as removeFileSync, writeFileSync, promises as fsp } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync as requireFsRenameSync, rmSync, unlinkSync as removeFileSync, writeFileSync, promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, extname, join, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { buildJobDiagnostics, recordDiagnosticEvent, writeJobDiagnostics } from './diagnostics.js'
 
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url))
 const ENGINE_DIR = join(PACKAGE_DIR, 'engine')
 const ANALYZE = join(ENGINE_DIR, 'pdf_analyze.py')
 const RENDER = join(ENGINE_DIR, 'pdf_render.py')
-const DOCX_EXPORT = join(ENGINE_DIR, 'docx_export.py')
 const OCR_PS1 = join(ENGINE_DIR, 'win_ocr.ps1')
 const PYTHON = process.env.PDF_TRANSLATOR_PYTHON || 'python'
 
@@ -39,6 +39,60 @@ const DEFAULT_SETTINGS = {
   concurrency: 3,
   reasoningPreference: 'auto', // auto | conversation | off | minimal | low | medium | high
   outputDir: '',
+}
+
+export const DEFAULT_CACHE_PREFIX_CHARS = 14000
+export const LOCAL_CACHE_PREFIX_CHARS = 1500
+const MAX_CACHE_ROOTS = 200
+export const LOCAL_RICH_MULTI_ITEM_MAX_CHARS = 1200
+export const LOCAL_RICH_SINGLE_ITEM_MAX_CHARS = 4000
+// Local translations use a new plain-text cache namespace so a previous
+// large-batch/local run cannot feed misaligned translations back in.
+export const LOCAL_CACHE_POLICY = 'local-v2'
+
+// Cloud routes keep the historical batching profile.  Local routes merge more
+// items per request to cut round trips; the configured character ceilings stay
+// below 6500.
+export const DEFAULT_BATCH_LIMITS = {
+  text: [3400, 22],
+  table: [3800, 30],
+  figureText: [3200, 18],
+  figureLine: [3000, 32],
+  rich: [3200, 12],
+}
+export const LOCAL_BATCH_LIMITS = {
+  // Quality first on local models: keep body batches small so a 4B model
+  // cannot lose the <item id> correspondence.
+  text: [3400, 10],
+  table: [6000, 48],
+  figureText: [6000, 32],
+  figureLine: [5000, 48],
+  // Tiny local formatting-recovery batches: multi-item batches count
+  // source markup + translation and stay at <=1200 chars; one oversized unit
+  // may run alone (up to LOCAL_RICH_SINGLE_ITEM_MAX_CHARS).
+  rich: [LOCAL_RICH_MULTI_ITEM_MAX_CHARS, 2],
+}
+const LOCAL_DSH_PROVIDER_IDS = new Set(['ollama', 'lmstudio', 'lm-studio', 'llamacpp', 'llama.cpp', 'llama-cpp', 'local'])
+
+export function batchLimitsFor(localFastMode) {
+  return localFastMode ? LOCAL_BATCH_LIMITS : DEFAULT_BATCH_LIMITS
+}
+
+/** DSH/session provider ids that are obviously local; cloud ids stay default. */
+export function isLocalProviderId(provider) {
+  const id = String(provider ?? '').trim().toLowerCase()
+  return id !== '' && LOCAL_DSH_PROVIDER_IDS.has(id)
+}
+
+/** External API Base URLs whose hostname is loopback (127.0.0.1/localhost/::1). */
+export function isLocalBaseURL(baseURL) {
+  try {
+    const url = new URL(String(baseURL ?? '').trim())
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+  } catch {
+    return false
+  }
 }
 
 function dataHome() {
@@ -82,6 +136,66 @@ function clampInt(value, min, max, fallback) {
   const n = Number(value)
   if (!Number.isFinite(n)) return fallback
   return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+function sameFsPath(left, right) {
+  const a = resolve(String(left))
+  const b = resolve(String(right))
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+function pathWithin(parent, child) {
+  const p = resolve(String(parent))
+  const c = resolve(String(child))
+  const normalize = (value) => (process.platform === 'win32' ? value.toLowerCase() : value)
+  const np = normalize(p)
+  const nc = normalize(c)
+  const prefix = np.endsWith(sep) ? np : `${np}${sep}`
+  return nc === np || nc.startsWith(prefix)
+}
+
+/** Only absolute, traversal-free, non-root paths may be scanned as output roots. */
+function normalizeOutputRoot(raw) {
+  const text = String(raw ?? '').trim()
+  if (!text || !isAbsolute(text)) return null
+  if (text.split(/[\\/]+/).includes('..')) return null
+  const resolved = resolve(text)
+  if (resolved === dirname(resolved)) return null
+  return resolved
+}
+
+const PLUGIN_WORK_MARKERS = ['cache.json', 'document.json', 'translation.json', 'diagnostics.json']
+
+function isPluginWorkDir(dir) {
+  let st
+  try { st = lstatSync(dir) } catch { return false }
+  if (!st.isDirectory() || st.isSymbolicLink()) return false
+  return PLUGIN_WORK_MARKERS.some((name) => {
+    try { return lstatSync(join(dir, name)).isFile() } catch { return false }
+  })
+}
+
+function measureTree(target) {
+  const result = { files: 0, dirs: 0, bytes: 0 }
+  const walk = (p) => {
+    let st
+    try { st = lstatSync(p) } catch { return }
+    if (st.isSymbolicLink()) {
+      result.files += 1
+      return
+    }
+    if (st.isDirectory()) {
+      result.dirs += 1
+      let entries = []
+      try { entries = readdirSync(p) } catch { return }
+      for (const name of entries) walk(join(p, name))
+    } else if (st.isFile()) {
+      result.files += 1
+      result.bytes += st.size
+    }
+  }
+  walk(target)
+  return result
 }
 
 function run(command, args, options = {}) {
@@ -166,6 +280,144 @@ function decodeXmlEntities(text) {
     .replace(/&amp;/g, '&')
 }
 
+const PROSE_UNIT_KINDS = new Set(['paragraph', 'title', 'heading', 'caption'])
+const BODY_OR_TITLE_KINDS = new Set(['paragraph', 'title', 'heading'])
+const NON_PROSE_UNIT_KINDS = new Set(['figure-text', 'figure-line', 'table-cell', 'table', 'reference', 'static', 'frontmatter'])
+
+function isProseTranslationUnit(item) {
+  if (!item) return false
+  const kind = String(item.kind || '')
+  const role = String(item.role || '')
+  if (NON_PROSE_UNIT_KINDS.has(kind) || NON_PROSE_UNIT_KINDS.has(role)) return false
+  return PROSE_UNIT_KINDS.has(kind) || PROSE_UNIT_KINDS.has(role)
+}
+
+function isBodyOrTitleUnit(item) {
+  if (!item) return false
+  const kind = String(item.kind || '')
+  const role = String(item.role || '')
+  if (NON_PROSE_UNIT_KINDS.has(kind) || NON_PROSE_UNIT_KINDS.has(role)) return false
+  return BODY_OR_TITLE_KINDS.has(kind) || BODY_OR_TITLE_KINDS.has(role)
+}
+
+function isRomanNumeral(text) {
+  return /^(?=[ivxlcdm])m{0,4}(cm|cd|d?c{0,3})(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})$/i.test(text)
+}
+
+/** Standalone page-number units in body/title text (e.g. "2", "iv", "· 4 ·"). */
+export function isPageNumberUnit(unit) {
+  if (!isBodyOrTitleUnit(unit)) return false
+  const raw = collapse(String(unit?.text || ''))
+  if (!raw || raw.length > 8) return false
+  const trimmed = raw.replace(/^[\s\-–—.·•|:()\[\]\/]+|[\s\-–—.·•|:()\[\]\/]+$/g, '')
+  if (!trimmed || trimmed.length > 6) return false
+  return /^\d+$/.test(trimmed) || isRomanNumeral(trimmed)
+}
+
+export function sourceTextForHeuristics(text) {
+  return decodeXmlEntities(String(text || '').replace(/<\/?f\b[^>]*>/gi, ' ')).replace(/\s+/g, '')
+}
+
+/**
+ * Clean tags a small model may add to a plain translation while preserving
+ * the actual Chinese/numbers. `<Link>`/`<Figure>` placeholders are deliberately
+ * left alone; if stripping tags empties a non-empty answer we fall back to the
+ * source text instead of deleting the unit.
+ */
+export function cleanPlainTranslation(raw, sourceText = '') {
+  const original = String(raw ?? '')
+  let text = original
+  // Malformed citation markers such as
+  // [Ef c="#0000ff" g="4" t="0.0,484.0">26 ] -> keep "26".
+  text = text.replace(/\[Ef\b[^\]>]*>([^\]]*)\]/gi, '$1')
+  text = text.replace(/\[Ef\b[^\]>]*>/gi, '')
+  text = text.replace(/\[Ef\b[^\]]*\]/gi, '')
+  text = text
+    .replace(/<\/?f\b[^>]*>/gi, '')
+    .replace(/<\/?Ef\b[^>]*>/gi, '')
+    .replace(/<\/?(?:b|i|u|em|strong|sup|sub|span|div|p|translation)\b[^>]*>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+  text = decodeXmlEntities(text).trim()
+  if (!text) {
+    if (!original.trim()) return ''
+    return decodeXmlEntities(String(sourceText ?? '').replace(/<\/?f\b[^>]*>/gi, '')).trim()
+  }
+  return text
+}
+
+/** Local jobs use a salted cache namespace; cloud cache keys stay unchanged. */
+export function translationCacheHash(item, localFastMode = false) {
+  const text = String(item?.text || '')
+  return localFastMode ? sha256(`${LOCAL_CACHE_POLICY}\u0000${text}`) : sha256(text)
+}
+
+/**
+ * Conservative batch-level anomaly detection: flag identical long prose
+ * translations (or a longer translation containing another long one) from
+ * different source items in one batch. OCR/figure labels are excluded because
+ * repeated short labels are normal there.
+ */
+export function pruneAnomalousTranslations(items, accumulated, richAccepted = null) {
+  if (!(accumulated instanceof Map)) return
+  try {
+    const entries = []
+    for (const item of items || []) {
+      if (!isProseTranslationUnit(item) || !accumulated.has(item.id)) continue
+      const translation = String(accumulated.get(item.id) || '').trim()
+      if (translation.length < 40) continue
+      entries.push({ id: item.id, source: sourceTextForHeuristics(item.text), translation })
+    }
+    const bad = new Set()
+    for (let i = 0; i < entries.length; i++) {
+      for (let j = i + 1; j < entries.length; j++) {
+        const a = entries[i]
+        const b = entries[j]
+        if (a.source && a.source === b.source) continue
+        if (a.translation === b.translation) {
+          bad.add(a.id)
+          bad.add(b.id)
+          continue
+        }
+        if (a.translation.includes(b.translation)) bad.add(a.id)
+        else if (b.translation.includes(a.translation)) bad.add(b.id)
+      }
+    }
+    for (const id of bad) {
+      accumulated.delete(id)
+      if (richAccepted && typeof richAccepted.delete === 'function') richAccepted.delete(id)
+    }
+  } catch {
+    /* heuristics must never break translation */
+  }
+}
+
+/** Fill page-number/title-number units from the source so render finds them. */
+export function prefillPageNumberTranslations(doc, translations) {
+  let count = 0
+  for (const unit of doc?.textUnits || []) {
+    if (!isPageNumberUnit(unit)) continue
+    if (typeof translations[unit.id] !== 'string') translations[unit.id] = String(unit.text || '')
+    count += 1
+  }
+  return count
+}
+
+export function translationLooksIncomplete(item, translation) {
+  if (item.kind === 'figure-line') return false
+  const rawTranslation = String(translation ?? '')
+  if (!rawTranslation.trim()) return true
+  const source = sourceTextForHeuristics(item.text)
+  const translated = cleanPlainTranslation(rawTranslation, '').replace(/\s+/g, '')
+  if (!translated) return true
+  // A small model sometimes returns only a heading or opening fragment for a
+  // long paragraph. Treat that as a miss so the smaller retry gets a chance.
+  if (source.length >= 50 && translated.length < source.length * 0.15) return true
+  // Conversely, a much longer answer for prose usually means the model merged
+  // or duplicated items; only apply this to long body/title/caption units.
+  if (isProseTranslationUnit(item) && source.length >= 100 && translated.length > source.length * 1.10) return true
+  return false
+}
+
 function parseTaggedTranslations(raw, ids) {
   const found = new Map()
   const wanted = new Set(ids)
@@ -199,7 +451,47 @@ const SYSTEM_PROMPT = [
   '9. Some source items contain inline formatting tags <f b="1">, <f i="1">, <f c="#rrggbb">, <f u="URL">, or <f g="page" t="x,y"> around spans. Preserve every such tag and its attributes exactly inside your translated item, wrapping the corresponding translated phrase. Never translate attributes, invent tags, or drop tags. These <f> tags are part of the item text; the outer <item> output format is unchanged.'
 ].join('\n')
 
-function buildUserPrompt(doc, batch) {
+const LOCAL_SYSTEM_PROMPT = [
+  '你是学术论文翻译，把输入的英文学术文本翻译成简体中文。',
+  '',
+  '规则：',
+  '1. 忠实、完整翻译每个输入项；不概括、不遗漏、不合并不解释、不添加原文没有的内容。',
+  '2. 保留数字、统计量、p 值、单位、缩写、基因/药物/样本名、引用编号和 URL；专名必要时写成“中文（English）”。',
+  '3. 使用自然、严谨的中文学术表达；已经是中文的文字保持不变。',
+  '4. 每个输入项必须对应且只对应一个输出项，id 原样保留：',
+  '<item id="输入项ID">译文</item>',
+  '5. 只输出这些 item，不要输出思考过程、说明或 Markdown 代码块。',
+  '',
+  '特殊类型：',
+  '- kind="figure-text"：翻译可读的自然语言标签；代码、变量名、数字、轴刻度和标识符保持不变。',
+  '- kind="figure-line"：图内 OCR 文本可能有噪声；只翻译有把握的自然语言，纯数字、代码、数据行或无法辨认的文字照抄原文，不要猜测。',
+  '- kind="table-cell"：只翻译自然语言，数字、符号、代码和模型名保持不变，单元格内不要换行。',
+].join('\n')
+
+function buildUserPrompt(doc, batch, localFastMode = false) {
+  if (localFastMode) {
+    const parts = []
+    parts.push(`论文题目（仅供参考）：${doc.title || ''}`)
+    if (batch.kind === 'figure-line' || batch.kind === 'figure-text') {
+      parts.push(`所在图：${batch.contextLabel || batch.figId || 'figure'}`)
+      if (batch.caption) parts.push(`图注（仅供参考，不要翻译输出）：${batch.caption}`)
+      parts.push('以下为图内文字，只翻译有把握的自然语言；代码、数字、坐标和无法辨认的内容保持原文。')
+    } else if (batch.kind === 'table-cell') {
+      parts.push(`所在表格：${batch.contextLabel || 'table'}`)
+      if (batch.caption) parts.push(`表注（仅供参考，不要翻译输出）：${batch.caption}`)
+      parts.push('以下为表格单元格，只翻译自然语言；数字、符号、代码和模型名保持不变。')
+    } else {
+      if (batch.contextBefore) parts.push(`上文参考（不要翻译输出）：${batch.contextBefore.slice(-300)}`)
+      if (batch.contextAfter) parts.push(`下文参考（不要翻译输出）：${batch.contextAfter.slice(0, 300)}`)
+      parts.push('请逐项翻译下面的内容，每个 id 只输出一个 <item>，不要合并或遗漏：')
+    }
+    parts.push('')
+    for (const item of batch.items) {
+      const attrs = [`id="${item.id}"`, `kind="${item.kind || 'paragraph'}"`]
+      parts.push(`<item ${attrs.join(' ')}>${item.richMarkup || item.text}</item>`)
+    }
+    return parts.join('\n')
+  }
   const parts = []
   parts.push(`Document context: ${doc.title}`)
   if (batch.kind === 'figure-line' || batch.kind === 'figure-text') {
@@ -243,6 +535,23 @@ const RICH_SYSTEM_PROMPT = [
   '',
   'Return ONLY one block per input unit, with no markdown fences and no commentary:',
   '<unit id="EXACT_ID">translation with <f ...>…</f> tags inserted</unit>'
+].join('\n')
+
+const LOCAL_RICH_SYSTEM_PROMPT = [
+  '你是格式标签迁移器。只做一件事：把 <source_markup> 里的 <f ...>…</f> 标签复制到 <translation> 对应的中文位置上。',
+  '',
+  '严格规则：',
+  '1. 禁止改写、增删、翻译或重排 <translation> 中的任何文字、数字或标点；只允许插入 <f ...> 和 </f> 标签。',
+  '2. 原样复制每个标签及其全部属性（b、i、c、u、g、t 等）；不增加、删除、合并标签，不改变 URL 或跳转目标。',
+  '3. 每个标签应包住译文中对应的那个词或短语；原文中整段被标签包住时，译文整段也用同一个标签包住。',
+  '4. 不要翻译、解释或输出思考过程。',
+  '5. 每个输入 unit 只输出一个结果，id 原样保留：',
+  '<unit id="单元ID">已插入 <f ...>…</f> 标签的译文</unit>',
+  '',
+  '示例：',
+  '<unit id="u1"><source_markup><f b="1">Methods</f> We studied ten patients.</source_markup><translation>方法 我们研究了十名患者。</translation></unit>',
+  '应输出：',
+  '<unit id="u1"><f b="1">方法</f> 我们研究了十名患者。</unit>',
 ].join('\n')
 
 function parseRichUnits(raw, ids) {
@@ -302,7 +611,7 @@ function smallEditDistance(a, b, cutoff = 3) {
   return prev[m]
 }
 
-function validateRichMarkup(markup, plainTranslation, sourceMarkup = '') {
+export function validateRichMarkup(markup, plainTranslation, sourceMarkup = '', strict = false) {
   if (typeof markup !== 'string' || !markup.trim() || !plainTranslation) return false
   let depth = 0
   const tagRe = /<f\b[^>]*>|<\/f>/g
@@ -317,6 +626,14 @@ function validateRichMarkup(markup, plainTranslation, sourceMarkup = '') {
     }
   }
   if (depth !== 0) return false
+  if (strict && sourceMarkup) {
+    // A "successful" local recovery must actually insert at least one tag when
+    // the source had formatting; otherwise the plain text would be reported as
+    // recovered without restoring any bold/color/link.
+    const sourceTags = (sourceMarkup.match(/<f\b/gi) || []).length
+    const actualTags = (markup.match(/<f\b/gi) || []).length
+    if (sourceTags > 0 && actualTags === 0) return false
+  }
   if (sourceMarkup) {
     // Hyperlink targets are strict: every original citation/URL link and its
     // destination must be present exactly. Purely visual tags are allowed to
@@ -333,6 +650,7 @@ function validateRichMarkup(markup, plainTranslation, sourceMarkup = '') {
   const stripped = decodeXmlEntities(markup.replace(/<\/?f\b[^>]*>/g, '')).replace(/\s+/g, '')
   const plain = String(plainTranslation).replace(/\s+/g, '')
   if (stripped === plain) return true
+  if (strict) return false
   // The editor model occasionally changes one conjunction or punctuation mark.
   // Accept tiny edits (<= 1% and never more than 2 characters) when formatting
   // and all link targets are otherwise intact.
@@ -340,20 +658,41 @@ function validateRichMarkup(markup, plainTranslation, sourceMarkup = '') {
   return smallEditDistance(stripped, plain, allowed) <= allowed
 }
 
-function buildRichBatches(doc, translations) {
-  const items = (doc.textUnits || [])
+function richCandidateItems(doc, translations) {
+  return (doc.textUnits || [])
     .filter(u => !['heading', 'title', 'reference', 'frontmatter', 'static'].includes(u.role))
+    .filter(u => !isPageNumberUnit(u))
     .filter(u => typeof u.richMarkup === 'string' && /<f\b/.test(u.richMarkup))
     .map(u => {
       const translation = String(translations[u.id] || u.text || '').trim()
       return { id: u.id, source: u.richMarkup, translation, text: u.richMarkup + '\n' + translation, role: u.role }
     })
     .filter(u => u.translation)
-  return batchesFor(items, 3200, 12)
 }
 
-class ModelClient {
-  constructor({ ctx, provider, model, mode, baseURL, apiKey, apiProtocol, signal, reasoningEffort, cachePrefix = '', cacheKey = '', sessionId = '', onUsage = null }) {
+export function buildRichBatches(doc, translations, localFastMode = false) {
+  const limits = batchLimitsFor(localFastMode).rich
+  const candidates = richCandidateItems(doc, translations)
+  if (!localFastMode) return batchesFor(candidates, limits[0], limits[1])
+  // 1200 chars is the multi-item batch budget.  A longer single unit may run
+  // alone (up to the 4000-char single-item safety ceiling); only units above
+  // that ceiling stay plain.  Short units are packed independently so long
+  // units do not fragment their multi-item batches.
+  const eligible = candidates.filter(u => u.text.length <= LOCAL_RICH_SINGLE_ITEM_MAX_CHARS)
+  const shortItems = eligible.filter(u => u.text.length <= limits[0])
+  const longItems = eligible.filter(u => u.text.length > limits[0])
+  return [...batchesFor(shortItems, limits[0], limits[1]), ...longItems.map(item => [item])]
+}
+
+/** Local rich units too large for the tiny prompt budget (kept plain). */
+export function localOversizedRichUnits(doc, translations) {
+  return richCandidateItems(doc, translations)
+    .filter(u => u.text.length > LOCAL_RICH_SINGLE_ITEM_MAX_CHARS)
+    .map(u => u.id)
+}
+
+export class ModelClient {
+  constructor({ ctx, provider, model, mode, baseURL, apiKey, apiProtocol, signal, reasoningEffort, cachePrefix = '', cacheKey = '', sessionId = '', onUsage = null, onEvent = null }) {
     this.ctx = ctx
     this.provider = provider
     this.model = model
@@ -367,11 +706,17 @@ class ModelClient {
     this.cacheKey = cacheKey
     this.sessionId = sessionId
     this.onUsage = onUsage
+    this.onEvent = typeof onEvent === 'function' ? onEvent : null
   }
 
   emitUsage(usage) {
     if (!usage || typeof this.onUsage !== 'function') return
     try { this.onUsage(usage) } catch { /* usage telemetry must never break a translation */ }
+  }
+
+  emitEvent(action, message, details) {
+    if (typeof this.onEvent !== 'function') return
+    try { this.onEvent({ action, message, details }) } catch { /* diagnostics must never break a model request */ }
   }
 
   fullSystem(system) {
@@ -381,6 +726,36 @@ class ModelClient {
   async call(system, user, maxTokens) {
     if (this.signal?.aborted) throw Object.assign(new Error('操作已取消'), { name: 'AbortError' })
     const fullSystem = this.fullSystem(system)
+    const startedAt = Date.now()
+    const request = {
+      mode: this.mode,
+      protocol: this.mode === 'api' ? this.apiProtocol : 'dsh',
+      provider: this.provider || '',
+      model: this.model || '',
+      maxTokens: Number(maxTokens) || 0,
+    }
+    this.emitEvent('model_request_start', '模型请求开始', request)
+    try {
+      const result = await this.callOnce(fullSystem, user, maxTokens)
+      this.emitEvent('model_request_end', '模型请求完成', {
+        ...request,
+        durationMs: Date.now() - startedAt,
+        outputChars: typeof result.content === 'string' ? result.content.length : 0,
+        hasOutput: Boolean(typeof result.content === 'string' && result.content.trim()),
+        finishReason: String(result.finishReason || ''),
+      })
+      return result.content
+    } catch (error) {
+      this.emitEvent('model_request_fail', '模型请求失败', {
+        ...request,
+        durationMs: Date.now() - startedAt,
+        error: String(error?.message || error),
+      })
+      throw error
+    }
+  }
+
+  async callOnce(fullSystem, user, maxTokens) {
     if (this.mode === 'api') {
       return this.apiProtocol === 'responses'
         ? await this.callExternalResponses(fullSystem, user, maxTokens)
@@ -427,7 +802,7 @@ class ModelClient {
       throw new Error(`模型 ${this.provider}/${this.model} 返回失败：${finish.failure?.message || finish.kind}`)
     }
     if (!raw.trim()) throw new Error(`模型 ${this.provider}/${this.model} 返回了空文本`)
-    return raw
+    return { content: raw, finishReason: finish?.kind || '' }
   }
 
   async requestJson(endpoint, headers, body) {
@@ -468,7 +843,7 @@ class ModelClient {
     const key = this.apiKey || process.env.PDF_TRANSLATOR_API_KEY || ''
     const headers = { 'content-type': 'application/json' }
     if (key) headers.authorization = `Bearer ${key}`
-    const result = await this.requestJson(endpoint, headers, {
+    const body = {
       model: this.model,
       messages: [
         { role: 'system', content: system },
@@ -477,7 +852,16 @@ class ModelClient {
       temperature: 0.2,
       max_tokens: maxTokens,
       stream: false,
-    })
+    }
+    // Ollama's OpenAI-compatible endpoint ignores top-level `think: false`;
+    // it disables Qwen3.5 thinking with `reasoning_effort: "none"`.
+    if (this.reasoningEffort === 'off') body.reasoning_effort = 'none'
+    let result = await this.requestJson(endpoint, headers, body)
+    // Keep older/non-reasoning providers working when they reject this field.
+    if (!result.ok && body.reasoning_effort && [400, 422].includes(result.status)) {
+      const { reasoning_effort: _ignored, ...fallbackBody } = body
+      result = await this.requestJson(endpoint, headers, fallbackBody)
+    }
     if (!result.ok) throw result.error
     const payload = result.payload
     if (!payload) throw new Error('外部 API 返回了非 JSON 响应')
@@ -502,7 +886,7 @@ class ModelClient {
         reasoningTokens: Number(u.completion_tokens_details?.reasoning_tokens || 0),
       })
     }
-    return content
+    return { content, finishReason: String(payload.choices?.[0]?.finish_reason || '') }
   }
 
   async callExternalResponses(system, user, maxTokens) {
@@ -569,7 +953,10 @@ class ModelClient {
         reasoningTokens: Number(u.output_tokens_details?.reasoning_tokens || 0),
       })
     }
-    return content
+    const finishReason = payload.status === 'incomplete'
+      ? `incomplete:${payload.incomplete_details?.reason || ''}`
+      : String(payload.status || '')
+    return { content, finishReason }
   }
 }
 
@@ -577,7 +964,7 @@ class ModelClient {
  * It is placed at the very start of every system prompt for both the main
  * translation pass and the formatting pass, so only the short task suffix and
  * user batch differ between requests. */
-function buildDocumentCachePrefix(doc, maxChars = 14000) {
+export function buildDocumentCachePrefix(doc, maxChars = DEFAULT_CACHE_PREFIX_CHARS) {
   const parts = []
   let used = 0
   for (const u of doc.textUnits || []) {
@@ -600,7 +987,9 @@ function buildDocumentCachePrefix(doc, maxChars = 14000) {
   ].join('\n')
 }
 
-function batchesFor(items, maxChars, maxItems) {
+const batchSentText = (item) => String(item?.richMarkup || item?.text || '')
+
+export function batchesFor(items, maxChars, maxItems) {
   const out = []
   let current = []
   let chars = 0
@@ -621,10 +1010,10 @@ function batchesFor(items, maxChars, maxItems) {
     }
     out.push(current.slice(0, splitAt))
     current = current.slice(splitAt)
-    chars = current.reduce((n, x) => n + String(x.text || '').length, 0)
+    chars = current.reduce((n, x) => n + batchSentText(x).length, 0)
   }
   for (const item of items) {
-    const len = String(item.text || '').length
+    const len = batchSentText(item).length
     if (current.length && (current.length >= maxItems || chars + len > maxChars)) flush()
     current.push(item)
     chars += len
@@ -634,11 +1023,15 @@ function batchesFor(items, maxChars, maxItems) {
   return out.filter(b => b.length)
 }
 
-function buildBatches(doc) {
+export function buildBatches(doc, localFastMode = false) {
+  const limits = batchLimitsFor(localFastMode)
   const batches = []
-  const textUnits = (doc.textUnits || []).filter(u => u.translate !== false && String(u.text || '').trim())
-  const flat = textUnits.filter(u => u.kind !== 'figure-text').map(u => ({ id: u.id, text: u.text, kind: u.kind || 'paragraph', role: u.role, richMarkup: u.richMarkup || '' }))
-  const chunks = batchesFor(flat, 3400, 22)
+  const textUnits = (doc.textUnits || []).filter(u => u.translate !== false && String(u.text || '').trim() && !isPageNumberUnit(u))
+  const flat = textUnits.filter(u => u.kind !== 'figure-text').map(u => ({
+    id: u.id, text: u.text, kind: u.kind || 'paragraph', role: u.role,
+    richMarkup: localFastMode ? '' : (u.richMarkup || ''),
+  }))
+  const chunks = batchesFor(flat, limits.text[0], limits.text[1])
   for (const chunk of chunks) {
     const firstIdx = flat.findIndex(x => x.id === chunk[0].id)
     const lastIdx = flat.findIndex(x => x.id === chunk[chunk.length - 1].id)
@@ -662,7 +1055,7 @@ function buildBatches(doc) {
       if (/^(?:gpt-[\w.\-]+|BFS-LLM|Embedded(?:-based)?|None|null|NaN)$/i.test(text)) return
       cells.push({ id: `${tb.id}:${ri}:${ci}`, text, kind: 'table-cell', role: 'table-cell' })
     }))
-    for (const chunk of batchesFor(cells, 3800, 30)) {
+    for (const chunk of batchesFor(cells, limits.table[0], limits.table[1])) {
       batches.push({ kind: 'table-cell', items: chunk, contextLabel: tb.label || tb.id, caption, description: `${tb.label || tb.id} 表格` })
     }
   }
@@ -671,8 +1064,8 @@ function buildBatches(doc) {
     const capEl = (doc.elements || []).find(e => e.id === fig.captionId)
     const caption = capEl?.text || ''
     const units = textUnits.filter(u => u.kind === 'figure-text' && u.figId === fig.id)
-      .map(u => ({ id: u.id, text: u.text, kind: 'figure-text', role: 'figure-text', richMarkup: u.richMarkup || '' }))
-    for (const chunk of batchesFor(units, 3200, 18)) {
+      .map(u => ({ id: u.id, text: u.text, kind: 'figure-text', role: 'figure-text', richMarkup: localFastMode ? '' : (u.richMarkup || '') }))
+    for (const chunk of batchesFor(units, limits.figureText[0], limits.figureText[1])) {
       batches.push({ kind: 'figure-text', items: chunk, figId: fig.id, contextLabel: fig.label || fig.id, caption, description: `${fig.label || fig.id} 图内矢量文字` })
     }
   }
@@ -687,7 +1080,7 @@ function buildBatches(doc) {
       if (Number(ln.pixelHeight || 0) < 7.5) continue
       lines.push({ id: ln.id, text, kind: 'figure-line', role: 'figure-line' })
     }
-    for (const chunk of batchesFor(lines, 3000, 32)) {
+    for (const chunk of batchesFor(lines, limits.figureLine[0], limits.figureLine[1])) {
       batches.push({ kind: 'figure-line', items: chunk, figId: fig.id, contextLabel: fig.label || fig.id, caption, description: `${fig.label || fig.id} 图内文字` })
     }
   }
@@ -707,6 +1100,7 @@ export function apply(ctx, pluginConfig = {}) {
   const uploadDir = join(dataDir, 'uploads')
   const jobsDir = join(dataDir, 'jobs')
   const settingsPath = join(dataDir, 'settings.json')
+  const cacheRootsPath = join(dataDir, 'cache-roots.json')
   mkdirSync(uploadDir, { recursive: true })
   mkdirSync(jobsDir, { recursive: true })
   let settings = { ...DEFAULT_SETTINGS, ...(readJson(settingsPath, {}) || {}) }
@@ -725,6 +1119,15 @@ export function apply(ctx, pluginConfig = {}) {
     }
   }
 
+  function directoryPickerCapability() {
+    try {
+      const capability = getService('directoryPicker')?.capability?.()
+      return capability && typeof capability === 'object' && typeof capability.kind === 'string' ? capability : null
+    } catch {
+      return null
+    }
+  }
+
   function saveSettings() {
     writeJson(settingsPath, {
       engine: settings.engine,
@@ -737,6 +1140,279 @@ export function apply(ctx, pluginConfig = {}) {
       reasoningPreference: String(settings.reasoningPreference || 'auto'),
       outputDir: settings.outputDir,
     })
+  }
+
+  function loadCacheRoots() {
+    const raw = readJson(cacheRootsPath, null)
+    const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.roots) ? raw.roots : [])
+    const roots = []
+    for (const entry of list) {
+      const root = normalizeOutputRoot(entry)
+      if (root && !roots.some((item) => sameFsPath(item, root))) roots.push(root)
+    }
+    return roots
+  }
+
+  function rememberCacheRoot(rootRaw) {
+    try {
+      const root = normalizeOutputRoot(rootRaw)
+      if (!root) return
+      const roots = loadCacheRoots().filter((item) => {
+        try {
+          const st = lstatSync(item)
+          return st.isDirectory() && !st.isSymbolicLink()
+        } catch {
+          return false
+        }
+      })
+      if (!roots.some((item) => sameFsPath(item, root))) roots.push(root)
+      if (roots.length > MAX_CACHE_ROOTS) roots.splice(0, roots.length - MAX_CACHE_ROOTS)
+      writeJson(cacheRootsPath, { version: 1, roots })
+    } catch {
+      /* cache-root registry is best effort and must never break a job */
+    }
+  }
+
+  function activeJobForCleanup() {
+    if (activeJobId) {
+      const active = jobs.get(activeJobId)
+      if (!active || ['queued', 'running', 'cancelling'].includes(active.status)) return active || { id: activeJobId, status: 'running' }
+    }
+    for (const job of jobs.values()) {
+      if (['queued', 'running', 'cancelling'].includes(job.status)) return job
+    }
+    return null
+  }
+
+  function newCleanupSummary() {
+    return {
+      removedFiles: 0,
+      removedDirs: 0,
+      freedBytes: 0,
+      uploadsRemoved: 0,
+      jobDirsRemoved: 0,
+      workDirsRemoved: 0,
+      uploadRemoved: false,
+      skipped: [],
+      errors: [],
+      cleanedAt: Date.now(),
+    }
+  }
+
+  function removeWorkCacheDir(workDir, summary, label) {
+    if (basename(workDir) !== '.work') {
+      summary.skipped.push(`${label}: 目标不是 .work 目录，未清理`)
+      return false
+    }
+    if (!isPluginWorkDir(workDir)) {
+      summary.skipped.push(`${label}: .work 缺少插件产物标记或不是普通目录，未清理`)
+      return false
+    }
+    const stats = measureTree(workDir)
+    try {
+      rmSync(workDir, { recursive: true, force: true })
+    } catch (error) {
+      summary.errors.push(`${label}: 删除 .work 失败（${error?.code || error?.message || error}）`)
+      return false
+    }
+    summary.removedFiles += stats.files
+    summary.removedDirs += stats.dirs
+    summary.freedBytes += stats.bytes
+    summary.workDirsRemoved += 1
+    return true
+  }
+
+  function removeUploadedFile(absPath, summary, label) {
+    if (!pathWithin(uploadDir, absPath) || sameFsPath(uploadDir, absPath)) {
+      summary.skipped.push(`${label}: 不在插件 uploads 目录内，未删除`)
+      return false
+    }
+    let st
+    try {
+      st = lstatSync(absPath)
+    } catch {
+      summary.skipped.push(`${label}: 文件不存在`)
+      return false
+    }
+    if (!st.isFile()) {
+      summary.skipped.push(`${label}: 不是普通文件，未删除`)
+      return false
+    }
+    try {
+      rmSync(absPath, { force: true })
+    } catch (error) {
+      summary.errors.push(`${label}: 删除失败（${error?.code || error?.message || error}）`)
+      return false
+    }
+    summary.removedFiles += 1
+    summary.freedBytes += st.size
+    summary.uploadsRemoved += 1
+    return true
+  }
+
+  function clearCurrentCache(job) {
+    const summary = newCleanupSummary()
+    const pdfPath = String(job.pdfPath || '').trim()
+    if (pdfPath) {
+      const absPdf = resolve(pdfPath)
+      if (pathWithin(uploadDir, absPdf) && !sameFsPath(uploadDir, absPdf)) {
+        summary.uploadRemoved = removeUploadedFile(absPdf, summary, '本次任务上传的 PDF 副本')
+      } else {
+        summary.skipped.push('任务 PDF 为原始路径（不在插件 uploads 内），未删除原始 PDF')
+      }
+    }
+    if (!job.outDir) {
+      summary.skipped.push('任务尚未建立输出目录，没有 .work 缓存可清理')
+      return summary
+    }
+    const outDir = resolve(job.outDir)
+    const outRoot = job.outRoot ? resolve(job.outRoot) : ''
+    if (!outRoot || !pathWithin(outRoot, outDir)) {
+      summary.errors.push('输出目录不在任务输出根目录内，拒绝清理 .work')
+      return summary
+    }
+    const workDir = join(outDir, '.work')
+    if (!existsSync(workDir)) {
+      summary.skipped.push('任务输出目录中没有 .work 缓存')
+      return summary
+    }
+    removeWorkCacheDir(workDir, summary, `任务 ${job.id}`)
+    return summary
+  }
+
+  function clearAllUploads(summary) {
+    let entries = []
+    try {
+      entries = readdirSync(uploadDir, { withFileTypes: true })
+    } catch (error) {
+      if (existsSync(uploadDir)) summary.errors.push(`读取 uploads 目录失败（${error?.code || error?.message || error}）`)
+      return
+    }
+    for (const entry of entries) {
+      const absPath = join(uploadDir, entry.name)
+      if (!/\.pdf$/i.test(entry.name)) {
+        summary.skipped.push(`uploads 中非 PDF 文件保留：${entry.name}`)
+        continue
+      }
+      if (!pathWithin(uploadDir, absPath) || sameFsPath(uploadDir, absPath)) {
+        summary.errors.push(`拒绝清理 uploads 之外的路径：${absPath}`)
+        continue
+      }
+      removeUploadedFile(absPath, summary, `uploads/${entry.name}`)
+    }
+  }
+
+  function clearAllJobDirs(summary) {
+    let entries = []
+    try {
+      entries = readdirSync(jobsDir, { withFileTypes: true })
+    } catch (error) {
+      if (existsSync(jobsDir)) summary.errors.push(`读取 jobs 目录失败（${error?.code || error?.message || error}）`)
+      return
+    }
+    for (const entry of entries) {
+      const absPath = join(jobsDir, entry.name)
+      if (!pathWithin(jobsDir, absPath) || sameFsPath(jobsDir, absPath)) {
+        summary.errors.push(`拒绝清理 jobs 之外的路径：${absPath}`)
+        continue
+      }
+      const stats = measureTree(absPath)
+      try {
+        rmSync(absPath, { recursive: true, force: true })
+      } catch (error) {
+        summary.errors.push(`清理任务目录失败（${entry.name}）：${error?.code || error?.message || error}`)
+        continue
+      }
+      summary.removedFiles += stats.files
+      summary.removedDirs += stats.dirs
+      summary.freedBytes += stats.bytes
+      summary.jobDirsRemoved += 1
+    }
+  }
+
+  function clearAllOutputWorkDirs(summary) {
+    const roots = []
+    const addRoot = (raw) => {
+      const root = normalizeOutputRoot(raw)
+      if (!root) {
+        if (String(raw ?? '').trim()) summary.skipped.push(`忽略无效输出根：${String(raw).trim()}`)
+        return
+      }
+      if (!roots.some((item) => sameFsPath(item, root))) roots.push(root)
+    }
+    for (const root of loadCacheRoots()) addRoot(root)
+    addRoot(settings.outputDir)
+    for (const job of jobs.values()) if (job.outRoot) addRoot(job.outRoot)
+    for (const root of roots) {
+      if (!existsSync(root)) continue
+      let st
+      try { st = lstatSync(root) } catch { continue }
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        summary.skipped.push(`输出根不是普通目录，跳过：${root}`)
+        continue
+      }
+      let entries = []
+      try {
+        entries = readdirSync(root, { withFileTypes: true })
+      } catch (error) {
+        summary.errors.push(`读取输出根失败（${root}）：${error?.code || error?.message || error}`)
+        continue
+      }
+      // Task output folders may be nested one or more levels below a known
+      // root (for example `<output>/翻译成品/<paper>/.work`). Walk the known
+      // root recursively, but never follow symlinks or descend into .work.
+      const walk = (dir, depth) => {
+        if (depth > 6) return
+        let entries = []
+        try {
+          entries = readdirSync(dir, { withFileTypes: true })
+        } catch (error) {
+          summary.errors.push(`读取输出目录失败（${dir}）：${error?.code || error?.message || error}`)
+          return
+        }
+        for (const entry of entries) {
+          if (entry.isSymbolicLink()) continue
+          if (entry.name === '.work') {
+            if (entry.isDirectory()) {
+              const workDir = join(dir, '.work')
+              if (pathWithin(root, workDir) && !sameFsPath(root, workDir)) {
+                removeWorkCacheDir(workDir, summary, `输出 ${dir}`)
+              }
+            }
+            continue
+          }
+          if (!entry.isDirectory()) continue
+          const child = join(dir, entry.name)
+          if (!pathWithin(root, child) || sameFsPath(root, child)) continue
+          walk(child, depth + 1)
+        }
+      }
+      walk(root, 0)
+    }
+  }
+
+  function clearAllCaches() {
+    const summary = newCleanupSummary()
+    try { clearAllOutputWorkDirs(summary) } catch (error) { summary.errors.push(`清理输出目录 .work 失败：${error?.message || error}`) }
+    try { clearAllUploads(summary) } catch (error) { summary.errors.push(`清理 uploads 失败：${error?.message || error}`) }
+    try { clearAllJobDirs(summary) } catch (error) { summary.errors.push(`清理 jobs 失败：${error?.message || error}`) }
+    // A successful clear-all should not leave a growing historical root list.
+    // Keep only the current output root and any root with a deletion error so a
+    // failed cache can be retried later.
+    try {
+      const keep = []
+      const current = normalizeOutputRoot(settings.outputDir)
+      if (current) keep.push(current)
+      for (const root of loadCacheRoots()) {
+        if (summary.errors.some((message) => String(message).includes(root)) && !keep.some((item) => sameFsPath(item, root))) {
+          keep.push(root)
+        }
+      }
+      writeJson(cacheRootsPath, { version: 1, roots: keep.slice(-MAX_CACHE_ROOTS) })
+    } catch {
+      /* registry compaction is best effort and never changes cleanup results */
+    }
+    return summary
   }
 
   function currentSessionModel(sessionId) {
@@ -840,7 +1516,7 @@ export function apply(ctx, pluginConfig = {}) {
     return providers
   }
 
-  async function modelClientFor(body, sessionId, signal) {
+  async function modelClientFor(body, sessionId, signal, onEvent = null) {
     const mode = ['session', 'dsh', 'api'].includes(body.engine) ? body.engine : 'session'
     const preference = String(body.reasoningPreference || settings.reasoningPreference || 'auto').toLowerCase()
     if (mode === 'session') {
@@ -848,7 +1524,8 @@ export function apply(ctx, pluginConfig = {}) {
       if (!m) throw new Error('无法读取当前对话模型。请先在对话底部的模型菜单中选好模型，再打开翻译面板。')
       const resolved = await resolveReasoningEffort(m.provider, m.model, preference, m.reasoningEffort)
       const effort = resolved ?? (preference === 'conversation' ? m.reasoningEffort : (['off', 'minimal', 'low', 'medium', 'high'].includes(preference) ? preference : undefined))
-      return { client: new ModelClient({ ctx, provider: m.provider, model: m.model, mode: 'dsh', signal, reasoningEffort: effort, sessionId }), label: await modelLabel(m.provider, m.model), provider: m.provider, model: m.model, engine: 'session', reasoningEffort: effort }
+      const localFastMode = isLocalProviderId(m.provider)
+      return { client: new ModelClient({ ctx, provider: m.provider, model: m.model, mode: 'dsh', signal, reasoningEffort: effort, sessionId, onEvent }), label: await modelLabel(m.provider, m.model), provider: m.provider, model: m.model, engine: 'session', reasoningEffort: effort, localFastMode, localFastReason: localFastMode ? 'local-provider' : '' }
     }
     if (mode === 'dsh') {
       const provider = String(body.dshProvider || settings.dshProvider || '').trim()
@@ -856,7 +1533,8 @@ export function apply(ctx, pluginConfig = {}) {
       if (!provider || !model) throw new Error('请选择“其他 DSH 模型”的 provider 与 model。')
       const resolved = await resolveReasoningEffort(provider, model, preference)
       const effort = resolved ?? (['off', 'minimal', 'low', 'medium', 'high'].includes(preference) ? preference : undefined)
-      return { client: new ModelClient({ ctx, provider, model, mode: 'dsh', signal, reasoningEffort: effort, sessionId }), label: await modelLabel(provider, model), provider, model, engine: 'dsh', reasoningEffort: effort }
+      const localFastMode = isLocalProviderId(provider)
+      return { client: new ModelClient({ ctx, provider, model, mode: 'dsh', signal, reasoningEffort: effort, sessionId, onEvent }), label: await modelLabel(provider, model), provider, model, engine: 'dsh', reasoningEffort: effort, localFastMode, localFastReason: localFastMode ? 'local-provider' : '' }
     }
     const baseURL = String(body.apiBase || settings.apiBase || '').trim()
     const model = String(body.apiModel || settings.apiModel || '').trim()
@@ -865,8 +1543,9 @@ export function apply(ctx, pluginConfig = {}) {
     if (!baseURL || !model) throw new Error('请在“外部 API”中填写 Base URL 与模型名。')
     const apiEffort = apiProtocol === 'responses'
       ? ((['off', 'minimal', 'low', 'medium', 'high'].includes(preference)) ? preference : 'low')
-      : ''
-    return { client: new ModelClient({ ctx, mode: 'api', provider: 'external-api', model, baseURL, apiKey, apiProtocol, signal, reasoningEffort: apiEffort }), label: `外部 API（${apiProtocol === 'responses' ? 'Responses' : 'Chat Completions'}）· ${model}`, provider: 'external-api', model, engine: 'api', reasoningEffort: apiEffort }
+      : (preference === 'off' ? 'off' : '')
+    const localFastMode = isLocalBaseURL(baseURL)
+    return { client: new ModelClient({ ctx, mode: 'api', provider: 'external-api', model, baseURL, apiKey, apiProtocol, signal, reasoningEffort: apiEffort, onEvent }), label: `外部 API（${apiProtocol === 'responses' ? 'Responses' : 'Chat Completions'}）· ${model}`, provider: 'external-api', model, engine: 'api', reasoningEffort: apiEffort, localFastMode, localFastReason: localFastMode ? 'local-api' : '' }
   }
 
   function summarize(job) {
@@ -907,6 +1586,7 @@ export function apply(ctx, pluginConfig = {}) {
     job.progress = Math.max(job.progress || 0, progress)
     job.message = message
     touch(job)
+    recordDiagnosticEvent(job, 'stage', message, { stage: job.stage, progress: Math.round(job.progress || 0) })
   }
 
   async function runOcr(doc, workdir, signal, warnings) {
@@ -959,44 +1639,53 @@ export function apply(ctx, pluginConfig = {}) {
     return ocrMap
   }
 
-  async function translateBatch(model, doc, batch, maxTokens, signal) {
-    const userPrompt = buildUserPrompt(doc, batch)
+  async function translateBatch(model, doc, batch, maxTokens, signal, localFastMode = false) {
     let lastError = null
     const accumulated = new Map()
     const richAccepted = new Map()
-    const originalItems = batch.items.slice()
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const raw = await model.call(SYSTEM_PROMPT, userPrompt, maxTokens)
-        const parsed = parseTaggedTranslations(raw, originalItems.map(x => x.id))
-        for (const item of originalItems) {
-          const value = parsed.get(item.id)
-          if (value === undefined) continue
-          const sourceMarkup = typeof item.richMarkup === 'string' ? item.richMarkup : ''
-          if (sourceMarkup && /<f\b/i.test(sourceMarkup)) {
-            const plain = decodeXmlEntities(value.replace(/<\/?f\b[^>]*>/gi, '')).trim()
-            if (plain || item.kind === 'figure-line') {
-              accumulated.set(item.id, plain)
-              if (validateRichMarkup(value.trim(), plain, sourceMarkup)) richAccepted.set(item.id, value.trim())
-              else richAccepted.delete(item.id)
-            }
-          } else {
-            accumulated.set(item.id, value)
-          }
+    let pending = batch.items.slice()
+    const applyParsed = (raw, wanted) => {
+      const parsed = parseTaggedTranslations(raw, wanted.map(x => x.id))
+      for (const item of wanted) {
+        const value = parsed.get(item.id)
+        if (value === undefined) continue
+        const sourceMarkup = typeof item.richMarkup === 'string' ? item.richMarkup : ''
+        const plain = cleanPlainTranslation(value, item.text)
+        if (item.kind !== 'figure-line' && !plain) continue
+        if (translationLooksIncomplete(item, plain)) continue
+        if (sourceMarkup && /<f\b/i.test(sourceMarkup)) {
+          accumulated.set(item.id, plain)
+          if (validateRichMarkup(value.trim(), plain, sourceMarkup)) richAccepted.set(item.id, value.trim())
+          else richAccepted.delete(item.id)
+        } else {
+          accumulated.set(item.id, plain)
         }
-        const missing = originalItems.filter(x => !accumulated.has(x.id) || (x.kind !== 'figure-line' && !String(accumulated.get(x.id) || '').trim()))
-        if (!missing.length) return { plain: accumulated, rich: richAccepted }
-        lastError = new Error(`模型漏掉或返回了空译文：${missing.map(x => x.id).slice(0, 6).join(', ')}`)
+      }
+    }
+    for (let attempt = 0; attempt < 2 && pending.length; attempt++) {
+      try {
+        // Retry only the still-missing items. Resending the whole original
+        // batch often reproduces the same omission in a small local model.
+        const raw = await model.call(
+          localFastMode ? LOCAL_SYSTEM_PROMPT : SYSTEM_PROMPT,
+          buildUserPrompt(doc, { ...batch, items: pending }, localFastMode),
+          maxTokens,
+        )
+        applyParsed(raw, pending)
+        pruneAnomalousTranslations(batch.items, accumulated, richAccepted)
+        pending = pending.filter(item => !accumulated.has(item.id))
+        if (!pending.length) break
+        lastError = new Error(`模型漏掉或返回了空译文：${pending.map(x => x.id).slice(0, 6).join(', ')}`)
       } catch (error) {
         if (signal.aborted || error?.name === 'AbortError') throw error
         lastError = error
-        if (String(error.message || '').includes('空文本') || String(error.message || '').includes('长度限制')) break
       }
     }
-    throw lastError || new Error('翻译批次失败')
+    if (pending.length && !accumulated.size && lastError) throw lastError
+    return { plain: accumulated, rich: richAccepted, missing: pending.map(x => x.id) }
   }
 
-  async function annotateRichBatch(model, items, maxTokens, signal) {
+  async function annotateRichBatch(model, items, maxTokens, signal, strict = false) {
     const accepted = new Map()
     const invalid = new Map()
     let working = items.slice()
@@ -1005,12 +1694,12 @@ export function apply(ctx, pluginConfig = {}) {
       const prompt = working.map((it) =>
         `<unit id="${it.id}">\n<source_markup>${it.source}</source_markup>\n<translation>${it.translation}</translation>\n</unit>`
       ).join('\n\n')
-      const raw = await model.call(RICH_SYSTEM_PROMPT, prompt, maxTokens)
+      const raw = await model.call(strict ? LOCAL_RICH_SYSTEM_PROMPT : RICH_SYSTEM_PROMPT, prompt, maxTokens)
       const parsed = parseRichUnits(raw, working.map(x => x.id))
       const still = []
       for (const it of working) {
         const markup = parsed.get(it.id)
-        if (validateRichMarkup(markup, it.translation, it.source)) {
+        if (validateRichMarkup(markup, it.translation, it.source, strict)) {
           accepted.set(it.id, markup)
           invalid.delete(it.id)
         } else {
@@ -1078,12 +1767,15 @@ export function apply(ctx, pluginConfig = {}) {
       // Stable cached prefix and cache routing identity. The first request
       // warms the provider prefix cache; following requests and the formatting
       // pass reuse it instead of re-prefilling the full document context.
-      job.modelClient.cachePrefix = buildDocumentCachePrefix(doc)
+      // Local routes are charged per request and often use small context windows;
+      // keep only a short document intro there. Cloud routes retain the long
+      // cacheable prefix.
+      job.modelClient.cachePrefix = buildDocumentCachePrefix(doc, job.localFastMode ? LOCAL_CACHE_PREFIX_CHARS : DEFAULT_CACHE_PREFIX_CHARS)
       if (job.modelClient.mode === 'api') {
         job.modelClient.cacheKey = 'pdftr-' + sha256(`${doc.sourcePdf || doc.title}\u0000${job.modelClient.model || ''}`).slice(0, 32)
       }
       await updateStage(job, 'translating', 12, '准备翻译批次…')
-      const batches = buildBatches(doc)
+      const batches = buildBatches(doc, job.localFastMode)
       job.totalBatches = batches.length
       job.totalItems = batches.reduce((n, b) => n + b.items.length, 0)
       job.doneBatches = 0
@@ -1092,6 +1784,13 @@ export function apply(ctx, pluginConfig = {}) {
       const translations = {}
       const richTranslations = {}
       const richCache = { ...(previousRichCache || {}) }
+      // Standalone page numbers / numeric titles are not sent to the model.
+      // Prefill them with the source text so the renderer finds a translation
+      // and does not emit a missing-translation warning.
+      const skippedPageNumbers = prefillPageNumberTranslations(doc, translations)
+      if (skippedPageNumbers > 0) {
+        recordDiagnosticEvent(job, 'page_numbers_skipped', `跳过纯数字/页码单元 ${skippedPageNumbers} 个`, { count: skippedPageNumbers })
+      }
       const saveTranslations = async () => {
         await fsp.writeFile(transPath, JSON.stringify({ translations, richTranslations, meta: { jobId: job.id, model: job.modelLabel, updatedAt: Date.now() } }, null, 2), 'utf8')
       }
@@ -1107,15 +1806,31 @@ export function apply(ctx, pluginConfig = {}) {
       const pending = []
       for (let bi = 0; bi < batches.length; bi++) {
         const batch = batches[bi]
+        const cacheHits = new Map()
         const missing = []
         for (const item of batch.items) {
           const hit = cache[item.id]
-          if (hit && hit.hash === sha256(item.text) && typeof hit.translation === 'string' && (item.kind === 'figure-line' || hit.translation.trim())) {
-            translations[item.id] = hit.translation
-            job.doneItems += 1
-          } else {
-            missing.push(item)
+          const expectedHash = translationCacheHash(item, job.localFastMode)
+          if (hit && hit.hash === expectedHash && typeof hit.translation === 'string') {
+            let cleaned = cleanPlainTranslation(hit.translation, item.text)
+            if (item.kind === 'figure-line' && !cleaned.trim()) cleaned = String(item.text || '')
+            if ((item.kind === 'figure-line' || cleaned.trim()) && !translationLooksIncomplete(item, cleaned)) {
+              cacheHits.set(item.id, cleaned)
+              continue
+            }
           }
+          missing.push(item)
+        }
+        pruneAnomalousTranslations(batch.items, cacheHits)
+        for (const item of batch.items) {
+          if (!cacheHits.has(item.id)) continue
+          const cleaned = cacheHits.get(item.id)
+          translations[item.id] = cleaned
+          cache[item.id] = { hash: translationCacheHash(item, job.localFastMode), translation: cleaned }
+          job.doneItems += 1
+        }
+        for (const item of batch.items) {
+          if (!cacheHits.has(item.id) && !missing.includes(item)) missing.push(item)
         }
         if (missing.length) pending.push({ index: bi, batch: { ...batch, items: missing } })
         else job.doneBatches += 1
@@ -1130,20 +1845,25 @@ export function apply(ctx, pluginConfig = {}) {
         job.message = `翻译中（并发 ${concurrency}）：${batch.description || '文本批次'}（已完成 ${processedBatches}/${batches.length} 批）`
         job.progress = 12 + 80 * (job.doneItems / Math.max(1, job.totalItems))
         touch(job)
-        const parsed = await translateBatch(job.modelClient, doc, batch, maxTokens, signal)
+        recordDiagnosticEvent(job, 'batch_start', `开始翻译批次：${batch.description || '文本批次'}`, { kind: batch.kind || 'text', batchIndex: entry.index, items: batch.items.length })
+        const parsed = await translateBatch(job.modelClient, doc, batch, maxTokens, signal, job.localFastMode)
         for (const item of batch.items) {
           let zh = parsed.plain.get(item.id)
           if (zh === undefined) continue
           if (item.kind === 'figure-line' && zh === '') zh = item.text // leave OCR original; renderer treats equal as keep
           translations[item.id] = zh
-          cache[item.id] = { hash: sha256(item.text), translation: zh }
+          cache[item.id] = { hash: translationCacheHash(item, job.localFastMode), translation: zh }
           const markup = parsed.rich.get(item.id)
-          if (markup) {
+          if (markup && !job.localFastMode) {
             richTranslations[item.id] = markup
             richCache[item.id] = { hash: sha256(`${item.richMarkup || ''}\u0000${zh}`), markup }
           }
           job.doneItems += 1
         }
+        recordDiagnosticEvent(job, 'batch_end', `完成翻译批次：${batch.description || '文本批次'}`, {
+          kind: batch.kind || 'text', batchIndex: entry.index, items: batch.items.length,
+          translated: batch.items.length - (parsed.missing?.length || 0), missing: parsed.missing?.length || 0,
+        })
         job.doneBatches += 1
         processedBatches += 1
         touch(job)
@@ -1153,9 +1873,24 @@ export function apply(ctx, pluginConfig = {}) {
           await saveTranslations()
         })
       }
+      const processEntrySafe = async (entry) => {
+        try {
+          await processEntry(entry)
+        } catch (error) {
+          if (error?.name === 'AbortError' || signal.aborted) throw error
+          recordDiagnosticEvent(job, 'batch_fail', `批次失败：${entry.batch.description || '文本批次'}`, {
+            kind: entry.batch.kind || 'text', batchIndex: entry.index, items: entry.batch.items.length,
+            error: String(error?.message || error),
+          })
+          job.warnings.push(`${entry.batch.description || '文本批次'} 翻译失败，保留原文：${String(error?.message || error).slice(0, 200)}`)
+          job.doneBatches += 1
+          processedBatches += 1
+          touch(job)
+        }
+      }
       if (pending.length) {
         // Warm the provider prefix cache with one request before fanning out.
-        await processEntry(pending[0])
+        await processEntrySafe(pending[0])
         let nextPending = 1
         let poolError = null
         const worker = async () => {
@@ -1164,14 +1899,17 @@ export function apply(ctx, pluginConfig = {}) {
             const i = nextPending++
             if (i >= pending.length) return
             try {
-              await processEntry(pending[i])
+              await processEntrySafe(pending[i])
             } catch (error) {
               if (!poolError) poolError = error
               return
             }
           }
         }
-        const workers = Array.from({ length: Math.min(concurrency, pending.length) - 1 }, () => worker())
+        // The warm-up request above has already completed. Spawn workers for
+        // every remaining batch; with concurrency=1 this must still be one
+        // serial worker, otherwise only the first batch is ever processed.
+        const workers = Array.from({ length: Math.min(concurrency, pending.length - 1) }, () => worker())
         await Promise.allSettled(workers)
         if (poolError) throw poolError
       }
@@ -1186,8 +1924,16 @@ export function apply(ctx, pluginConfig = {}) {
 
       // Second pass: transfer inline bold/italic/colour/hyperlink formatting
       // into the existing plain translation without changing a single word.
-      const richBatches = buildRichBatches(doc, translations)
+      const richBatches = buildRichBatches(doc, translations, job.localFastMode)
       const richItems = richBatches.flat()
+      const oversizedRichIds = job.localFastMode ? localOversizedRichUnits(doc, translations) : []
+      job.richSkippedUnits = oversizedRichIds.length
+      if (oversizedRichIds.length) {
+        job.warnings.push(`本机格式恢复跳过超过单 item 上限（${LOCAL_RICH_SINGLE_ITEM_MAX_CHARS} 字符）的富文本单元（保留纯文本）：${oversizedRichIds.slice(0, 8).join(', ')}${oversizedRichIds.length > 8 ? ' 等' : ''}`)
+        recordDiagnosticEvent(job, 'rich_recovery_skipped_large', `本机格式恢复跳过 ${oversizedRichIds.length} 个超过单 item 上限（${LOCAL_RICH_SINGLE_ITEM_MAX_CHARS} 字符）的富文本单元`, {
+          count: oversizedRichIds.length, ids: oversizedRichIds.slice(0, 8),
+        })
+      }
       job.totalItems += richItems.length
       const richPending = []
       for (const batch of richBatches) {
@@ -1195,7 +1941,7 @@ export function apply(ctx, pluginConfig = {}) {
           const hash = sha256(item.source + '\u0000' + item.translation)
           item._hash = hash
           const hit = richCache[item.id]
-          if (hit && hit.hash === hash && validateRichMarkup(hit.markup, item.translation, item.source)) {
+          if (hit && hit.hash === hash && validateRichMarkup(hit.markup, item.translation, item.source, job.localFastMode)) {
             richTranslations[item.id] = hit.markup
             job.doneItems += 1
           } else {
@@ -1204,13 +1950,26 @@ export function apply(ctx, pluginConfig = {}) {
         }
       }
       await fsp.writeFile(richCachePath, JSON.stringify(richCache, null, 2), 'utf8')
-      const richPendingBatches = batchesFor(richPending, 3200, 12)
+      const richLimits = batchLimitsFor(job.localFastMode).rich
+      const richPendingBatches = batchesFor(richPending, richLimits[0], richLimits[1])
       job.totalBatches += richPendingBatches.length
+      if (richPending.length) {
+        recordDiagnosticEvent(job, 'rich_recovery_start', job.localFastMode ? '本机极小批次严格格式恢复开始' : '云端格式恢复开始', {
+          mode: job.richRecoveryMode, strict: job.richRecoveryStrict, candidates: richItems.length,
+          pending: richPending.length, batches: richPendingBatches.length,
+          maxItems: richLimits[1], maxChars: richLimits[0],
+        })
+      } else {
+        recordDiagnosticEvent(job, 'rich_skipped', richItems.length ? '格式恢复无待处理单元（已缓存或首轮已完成）' : '没有可恢复的富文本单元', {
+          mode: job.richRecoveryMode, strict: job.richRecoveryStrict, candidates: richItems.length, pending: 0,
+        })
+      }
       if (richPending.length) {
         job.stage = 'formatting'
         job.message = `恢复正文与图内文字的加粗、颜色、斜体、图标区与超链接（待处理 ${richPending.length} 个区块）…`
         job.progress = Math.max(job.progress, 12 + 80 * (job.doneItems / Math.max(1, job.totalItems)))
         touch(job)
+        recordDiagnosticEvent(job, 'stage', job.message, { stage: 'formatting', pending: richPending.length, progress: Math.round(job.progress || 0) })
       }
       let richBatchesDone = 0
       const richFailures = {}
@@ -1219,9 +1978,10 @@ export function apply(ctx, pluginConfig = {}) {
         job.message = `保留格式（并发 ${concurrency}）：加粗、颜色、斜体与超链接（已完成 ${richBatchesDone}/${richPendingBatches.length} 批）`
         job.progress = 12 + 80 * (job.doneItems / Math.max(1, job.totalItems))
         touch(job)
+        recordDiagnosticEvent(job, 'batch_start', `开始格式恢复批次（${batch.length} 项）`, { kind: 'rich', items: batch.length })
         let result
         try {
-          result = await annotateRichBatch(job.modelClient, batch, maxTokens, signal)
+          result = await annotateRichBatch(job.modelClient, batch, maxTokens, signal, job.localFastMode)
         } catch (error) {
           if (signal.aborted || error?.name === 'AbortError') throw error
           result = { accepted: new Map(), failed: batch.map(x => x.id), invalid: new Map(), error: String(error?.message || error) }
@@ -1237,6 +1997,15 @@ export function apply(ctx, pluginConfig = {}) {
             richFailures[item.id] = { ...detail, source: item.source, translation: item.translation }
           }
           job.doneItems += 1
+        }
+        const acceptedCount = result.accepted?.size || 0
+        if (acceptedCount === batch.length) {
+          recordDiagnosticEvent(job, 'batch_end', `完成格式恢复批次（${batch.length} 项）`, { kind: 'rich', items: batch.length, accepted: acceptedCount })
+        } else {
+          recordDiagnosticEvent(job, 'batch_fail', `格式恢复批次未全部成功（${batch.length} 项）`, {
+            kind: 'rich', items: batch.length, accepted: acceptedCount, failed: batch.length - acceptedCount,
+            error: result.error || '',
+          })
         }
         job.doneBatches += 1
         richBatchesDone += 1
@@ -1265,12 +2034,20 @@ export function apply(ctx, pluginConfig = {}) {
             }
           }
         }
-        const richWorkers = Array.from({ length: Math.min(concurrency, richPendingBatches.length) - 1 }, () => richWorker())
+        const richWorkers = Array.from({ length: Math.min(concurrency, richPendingBatches.length - 1) }, () => richWorker())
         await Promise.allSettled(richWorkers)
         if (richPoolError) throw richPoolError
       }
       if (Object.keys(richFailures).length) {
         try { await fsp.writeFile(join(finalDir, '.work', 'rich-failures.json'), JSON.stringify(richFailures, null, 2), 'utf8') } catch { /* diagnostic only */ }
+      }
+      job.richRecoveredUnits = Object.keys(richTranslations).length
+      job.richFailedUnits = Object.keys(richFailures).length
+      if (richItems.length) {
+        recordDiagnosticEvent(job, 'rich_recovery_end', '格式恢复结束', {
+          mode: job.richRecoveryMode, strict: job.richRecoveryStrict,
+          recovered: job.richRecoveredUnits, failed: job.richFailedUnits,
+        })
       }
       await saveTranslations()
       doc = JSON.parse(await fsp.readFile(docPath, 'utf8'))
@@ -1279,26 +2056,12 @@ export function apply(ctx, pluginConfig = {}) {
       await updateStage(job, 'rendering', 94, '回填译文，生成忠实排版 PDF…')
       const render = await runPython(RENDER, ['render', '--doc', docPath, '--translations', transPath, '--outdir', finalDir], signal, 300000)
       job.warnings.push(...(render.warnings || []))
-      // Export an editable, reflowable Word manuscript from the same parsed
-      // document and translation data. It never calls the model and a missing
-      // optional python-docx dependency must not discard the rendered PDF.
-      let docx = null
-      try {
-        docx = await runPython(DOCX_EXPORT, [
-          'export', '--doc', docPath, '--translations', transPath,
-          '--out', join(finalDir, `${analysis.safeTitle}-文献译文.docx`),
-        ], signal, 120000)
-      } catch (error) {
-        if (error?.name === 'AbortError' || signal.aborted) throw error
-        job.warnings.push(`Word 导出失败（PDF 不受影响）：${String(error?.message || error).slice(0, 240)}`)
-      }
       job.result = {
         title: analysis.title,
         outDir: finalDir,
         analysisMarkdown: join(finalDir, `${analysis.safeTitle}-文献解析.md`),
         translatedMarkdown: render.translatedMarkdown,
         translatedPdf: render.translatedPdf,
-        translatedDocx: docx?.docx || '',
         imageDir: join(finalDir, 'image'),
         pdfPageCount: render.pdfPageCount,
         pdfBytes: render.pdfBytes,
@@ -1316,6 +2079,18 @@ export function apply(ctx, pluginConfig = {}) {
         modelLabel: job.modelLabel,
         reasoningEffort: job.reasoningEffort || '',
         concurrency: job.concurrency,
+        localFastMode: Boolean(job.localFastMode),
+        localFastReason: job.localFastReason || '',
+        plainTextOnly: Boolean(job.plainTextOnly),
+        cachePolicy: job.cachePolicy || 'default',
+        richRecoveryMode: job.richRecoveryMode || (job.localFastMode ? 'local-tiny' : 'cloud'),
+        richRecoveryStrict: Boolean(job.richRecoveryStrict),
+        richBatchMaxChars: Number(job.richBatchMaxChars) || 0,
+        richBatchMaxItems: Number(job.richBatchMaxItems) || 0,
+        richSingleItemMaxChars: Number(job.richSingleItemMaxChars) || 0,
+        richRecoveredUnits: Number(job.richRecoveredUnits) || 0,
+        richFailedUnits: Number(job.richFailedUnits) || 0,
+        richSkippedUnits: Number(job.richSkippedUnits) || 0,
         cachePrefixChars: job.modelClient.cachePrefix ? job.modelClient.cachePrefix.length : 0,
         startedAt: job.createdAt,
         completedAt: Date.now(),
@@ -1330,19 +2105,28 @@ export function apply(ctx, pluginConfig = {}) {
       job.stage = 'completed'
       job.message = '翻译完成'
       touch(job)
+      recordDiagnosticEvent(job, 'job_complete', '翻译完成', { progress: 100 })
     } catch (error) {
       if (error?.name === 'AbortError' || job.abort.signal.aborted) {
         job.status = 'cancelled'
         job.stage = 'cancelled'
         job.message = '已取消；已完成的译文缓存会保留，可重新开始继续。'
+        touch(job)
+        recordDiagnosticEvent(job, 'job_cancel', job.message, {})
       } else {
         job.status = 'failed'
         job.stage = 'failed'
         job.message = '翻译失败'
         job.error = String(error?.message || error)
+        job.errorStack = String(error?.stack || '')
         touch(job)
+        recordDiagnosticEvent(job, 'job_fail', '翻译失败', { error: job.error })
       }
     } finally {
+      job.finishedAt = Date.now()
+      job.updatedAt = job.finishedAt
+      try { rememberCacheRoot(job.outRoot) } catch { /* registry must never affect the job */ }
+      try { writeJobDiagnostics(job, jobsDir) } catch { /* diagnostics must never affect the job */ }
       if (activeJobId === job.id) activeJobId = null
     }
   }
@@ -1395,12 +2179,48 @@ export function apply(ctx, pluginConfig = {}) {
       usage: { requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 },
       result: null,
       error: '',
+      errorStack: '',
+      finishedAt: 0,
+      provider: '',
+      model: '',
+      localFastMode: false,
+      localFastReason: '',
+      plainTextOnly: false,
+      cachePolicy: 'default',
+      richRecoveryMode: 'cloud',
+      richRecoveryStrict: false,
+      richBatchMaxChars: 0,
+      richBatchMaxItems: 0,
+      richSingleItemMaxChars: 0,
+      richRecoveredUnits: 0,
+      richFailedUnits: 0,
+      richSkippedUnits: 0,
+      events: [],
+      eventsDropped: 0,
     }
+    rememberCacheRoot(job.outRoot)
+    recordDiagnosticEvent(job, 'job_created', '任务已创建', {
+      engine: job.engine, concurrency: job.concurrency, maxTokens: job.maxTokens, reasoningPreference: job.reasoningPreference,
+    })
     try {
-      const m = await modelClientFor({ ...body, engine, reasoningPreference }, sessionId, job.abort.signal)
+      const m = await modelClientFor({ ...body, engine, reasoningPreference }, sessionId, job.abort.signal, (event) => {
+        recordDiagnosticEvent(job, event?.action, event?.message, event?.details)
+      })
       job.modelClient = m.client
       job.modelLabel = m.label
       job.engine = m.engine
+      job.provider = m.provider || ''
+      job.model = m.model || ''
+      job.localFastMode = m.localFastMode === true
+      job.localFastReason = m.localFastReason || ''
+      job.plainTextOnly = job.localFastMode
+      job.cachePolicy = job.localFastMode ? LOCAL_CACHE_POLICY : 'default'
+      job.richRecoveryMode = job.localFastMode ? 'local-tiny' : 'cloud'
+      job.richRecoveryStrict = job.localFastMode
+      const richProfile = batchLimitsFor(job.localFastMode).rich
+      job.richBatchMaxChars = richProfile[0]
+      job.richBatchMaxItems = richProfile[1]
+      job.richSingleItemMaxChars = job.localFastMode ? LOCAL_RICH_SINGLE_ITEM_MAX_CHARS : 0
       job.reasoningEffort = m.reasoningEffort || ''
       job.modelClient.onUsage = (usage) => {
         const u = job.usage
@@ -1409,7 +2229,25 @@ export function apply(ctx, pluginConfig = {}) {
           u[k] += Number(usage[k] || 0)
         }
       }
+      recordDiagnosticEvent(job, 'job_start', '任务开始', {
+        engine: job.engine, provider: job.provider, model: job.model,
+        reasoningEffort: job.reasoningEffort, concurrency: job.concurrency, maxTokens: job.maxTokens,
+        localFastMode: job.localFastMode, localFastReason: job.localFastReason,
+        plainTextOnly: job.plainTextOnly, cachePolicy: job.cachePolicy,
+        richRecoveryMode: job.richRecoveryMode, richRecoveryStrict: job.richRecoveryStrict,
+        richBatchMaxChars: job.richBatchMaxChars, richBatchMaxItems: job.richBatchMaxItems,
+        richSingleItemMaxChars: job.richSingleItemMaxChars,
+      })
     } catch (error) {
+      job.status = 'failed'
+      job.stage = 'failed'
+      job.message = '翻译失败'
+      job.error = String(error?.message || error)
+      job.errorStack = String(error?.stack || '')
+      job.finishedAt = Date.now()
+      job.updatedAt = job.finishedAt
+      recordDiagnosticEvent(job, 'job_fail', '任务启动失败', { error: job.error })
+      writeJobDiagnostics(job, jobsDir)
       throw error
     }
     jobs.set(job.id, job)
@@ -1476,7 +2314,7 @@ export function apply(ctx, pluginConfig = {}) {
   async function reveal(jobId, target) {
     const job = jobs.get(jobId)
     if (!job?.outDir) throw new Error('任务还没有输出目录')
-    const file = target === 'pdf' ? job.result?.translatedPdf : target === 'docx' ? job.result?.translatedDocx : target === 'markdown' ? job.result?.translatedMarkdown : target === 'analysis' ? job.result?.analysisMarkdown : job.outDir
+    const file = target === 'pdf' ? job.result?.translatedPdf : target === 'markdown' ? job.result?.translatedMarkdown : target === 'analysis' ? job.result?.analysisMarkdown : job.outDir
     if (!file) throw new Error('目标文件尚不存在')
     const abs = resolve(file)
     if (!(abs === resolve(job.outDir) || abs.startsWith(resolve(job.outDir) + sep))) throw new Error('只能打开该任务的输出目录')
@@ -1512,10 +2350,11 @@ export function apply(ctx, pluginConfig = {}) {
     const sessionId = String(req.headers[SESSION_HEADER] || url.searchParams.get('session') || '').trim()
     try {
       if (req.method === 'GET' && (sub === '/' || sub === '/health')) {
-        return ok(res, { name: '@accellwind/dsh-pdf-translator', version: '0.2.0', activeJob: activeJobId ? summarize(jobs.get(activeJobId)) : null, recentJobs: [...jobs.values()].slice(-8).reverse().map(summarize) })
+        return ok(res, { name: 'reinventing-the-translation-wheel', version: '0.3.0', activeJob: activeJobId ? summarize(jobs.get(activeJobId)) : null, recentJobs: [...jobs.values()].slice(-8).reverse().map(summarize) })
       }
       if (req.method === 'GET' && sub === '/bootstrap') {
         const m = currentSessionModel(sessionId)
+        const pickerCapability = directoryPickerCapability()
         return ok(res, {
           settings: { ...settings, hasApiKey: Boolean(externalApiKey || process.env.PDF_TRANSLATOR_API_KEY) },
           currentModel: m ? { provider: m.provider, model: m.model, label: await modelLabel(m.provider, m.model) } : null,
@@ -1525,6 +2364,10 @@ export function apply(ctx, pluginConfig = {}) {
           platform: process.platform,
           ocrAvailable: process.platform === 'win32' && existsSync(OCR_PS1),
           python: PYTHON,
+          // DSH's directoryPicker capability: only a native backend can open
+          // the OS folder dialog; browse (remote) backends cannot.
+          directoryPicker: pickerCapability?.kind || '',
+          canPickFolder: pickerCapability?.kind === 'native' && typeof pickerCapability.pick === 'function',
         })
       }
       if (req.method === 'GET' && sub === '/providers') {
@@ -1550,6 +2393,42 @@ export function apply(ctx, pluginConfig = {}) {
         saveSettings()
         return ok(res, { settings: { ...settings, hasApiKey: Boolean(externalApiKey || process.env.PDF_TRANSLATOR_API_KEY) } })
       }
+      if (req.method === 'POST' && sub === '/pick') {
+        // The payload is unused, but the body is consumed before a modal
+        // chooser opens so the client connection stays idle and reusable.
+        try { await readJsonBody(req) } catch { /* ignore malformed/empty body */ }
+        if (res.destroyed || res.writableEnded) return
+        const pickerCapability = directoryPickerCapability()
+        if (pickerCapability?.kind !== 'native' || typeof pickerCapability.pick !== 'function') {
+          return fail(res, 409, pickerCapability
+            ? `当前 DSH 的目录选择器为「${pickerCapability.kind}」模式，不是本机原生模式，无法打开系统文件夹对话框，请手动填写输出目录。`
+            : '当前 DSH 未提供目录选择服务（directoryPicker），无法打开系统文件夹对话框，请手动填写输出目录。', 'picker_unavailable')
+        }
+        // Abort the chooser when the caller disconnects (fetch aborted or the
+        // page/panel closed). res 'close' fires before our response on a
+        // dropped connection, so writableEnded distinguishes that from a
+        // normal completed response.
+        const pickAbort = new AbortController()
+        const abortPick = () => { try { pickAbort.abort() } catch { /* ignore */ } }
+        const onReqAborted = () => abortPick()
+        const onResClose = () => { if (!res.writableEnded) abortPick() }
+        req.once('aborted', onReqAborted)
+        res.once('close', onResClose)
+        try {
+          const picked = await pickerCapability.pick(pickAbort.signal)
+          if (pickAbort.signal.aborted || res.destroyed || res.writableEnded) return
+          return ok(res, { path: typeof picked === 'string' ? picked : '', cancelled: !picked })
+        } catch (error) {
+          if (pickAbort.signal.aborted || error?.name === 'AbortError') {
+            if (!res.writableEnded && !res.destroyed) return fail(res, 409, '已取消选择文件夹', 'picker_cancelled')
+            return
+          }
+          throw error
+        } finally {
+          req.removeListener('aborted', onReqAborted)
+          res.removeListener('close', onResClose)
+        }
+      }
       if (req.method === 'POST' && sub === '/upload') {
         const path = await handleUpload(req, res, url)
         return ok(res, { path, name: basename(path) })
@@ -1557,6 +2436,28 @@ export function apply(ctx, pluginConfig = {}) {
       if (req.method === 'POST' && sub === '/start') {
         const body = await readJsonBody(req)
         return ok(res, await startJob(body, sessionId), 202)
+      }
+      if (req.method === 'POST' && sub === '/cache/clear-current') {
+        const body = await readJsonBody(req)
+        const jobId = String(body.jobId || '').trim()
+        if (!jobId) return fail(res, 400, '缺少任务 ID（jobId）。', 'job_required')
+        const active = activeJobForCleanup()
+        if (active) return fail(res, 409, `有翻译任务正在运行或停止中（${active.id}），请等待结束后再清理缓存。`, 'job_running')
+        const job = jobs.get(jobId)
+        if (!job) return fail(res, 404, '找不到该任务；如需清理历史缓存，请使用“清理既往所有翻译缓存”。', 'job_not_found')
+        return ok(res, clearCurrentCache(job))
+      }
+      if (req.method === 'POST' && sub === '/cache/clear-all') {
+        await readJsonBody(req)
+        const active = activeJobForCleanup()
+        if (active) return fail(res, 409, `有翻译任务正在运行或停止中（${active.id}），请等待结束后再清理缓存。`, 'job_running')
+        return ok(res, clearAllCaches())
+      }
+      if (req.method === 'GET' && /^\/jobs\/[^/]+\/report$/.test(sub)) {
+        const id = decodeURIComponent(sub.split('/')[2])
+        const job = jobs.get(id)
+        if (!job) return fail(res, 404, '找不到任务', 'not_found')
+        return ok(res, buildJobDiagnostics(job))
       }
       if (req.method === 'GET' && /^\/jobs\/[^/]+$/.test(sub)) {
         const id = decodeURIComponent(sub.split('/')[2])
@@ -1574,6 +2475,7 @@ export function apply(ctx, pluginConfig = {}) {
           job.stage = 'cancelling'
           job.message = '已请求取消，正在停止…'
           touch(job)
+          recordDiagnosticEvent(job, 'cancel_requested', '已请求取消', {})
         }
         return ok(res, summarize(job))
       }

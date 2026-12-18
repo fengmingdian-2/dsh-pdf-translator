@@ -1,4 +1,4 @@
 - insert:
     - id: pdf-translator
-      name: '@accellwind/dsh-pdf-translator'
+      name: 'reinventing-the-translation-wheel'
       config: {}
